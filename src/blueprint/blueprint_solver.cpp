@@ -16,6 +16,7 @@
 #include <optional>
 #include <queue>
 #include <random>
+#include <stdexcept>
 #include <tuple>
 
 namespace aic
@@ -361,23 +362,37 @@ bool BlueprintSolver::solve(Product &product, BlueprintLayout &layout)
 
     const PlacementProblem problem{
         blueprint_name, plan, module_pylons, grid_w, grid_h, complex_network, standalone_plant};
-    const auto stages = dependency_rows(network);
-    bool solved = false;
-    if (!stages.empty() && options_.placement_seconds > 0)
-    {
-        auto staged_layout = layout;
-        solved = solve_placement(problem, network, stages, staged_layout);
-        if (solved)
-            layout = std::move(staged_layout);
-        else
-            log(LogLevel::Info, blueprint_name, ": retrying without dependency rows");
-    }
-    if (!solved && !solve_placement(problem, network, {}, layout))
+    if (!generate_layout(problem, network, layout))
         return false;
     routed_layouts_.emplace(
         std::move(signature.key),
         RoutedLayout{layout, std::move(signature.entity_order), std::move(signature.stream_order)});
     return finish();
+}
+
+bool BlueprintSolver::generate_layout(const PlacementProblem &problem, const FactoryNetwork &network,
+                                      BlueprintLayout &layout)
+{
+    switch (options_.algorithm)
+    {
+    case BlueprintAlgorithm::Staged:
+        if (const auto stages = dependency_rows(network);
+            !stages.empty() && options_.placement_seconds > 0)
+        {
+            log(LogLevel::Debug, problem.name, ": trying dependency rows");
+            auto candidate = layout;
+            if (solve_placement(problem, network, stages, candidate))
+            {
+                layout = std::move(candidate);
+                return true;
+            }
+            log(LogLevel::Info, problem.name, ": retrying without dependency rows");
+        }
+        [[fallthrough]];
+    case BlueprintAlgorithm::Unstaged:
+        return solve_placement(problem, network, {}, layout);
+    }
+    throw std::invalid_argument("Unknown blueprint algorithm");
 }
 
 bool BlueprintSolver::solve_placement(const PlacementProblem &problem, FactoryNetwork network,

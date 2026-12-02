@@ -1,5 +1,6 @@
 #pragma once
 
+#include "aic-planner/blueprint/blueprint_options.hpp"
 #include "aic-planner/logging.hpp"
 #include <optional>
 #include <string>
@@ -33,6 +34,7 @@ struct CliOptions
     double solve_seconds = 30.0;
     double compact_seconds = 0.0;
     std::optional<std::pair<int, int>> blueprint_size;
+    std::optional<BlueprintAlgorithm> blueprint_algorithm;
     LogLevel verbosity = LogLevel::Info;
 };
 CliOptions parse_cli(int argc, const char *const argv[]);

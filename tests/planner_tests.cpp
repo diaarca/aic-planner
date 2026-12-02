@@ -81,6 +81,15 @@ void command_line()
         },
         "requires blueprint generation");
     rejects([&] { parse({"--share-crops", "data/valley_iv"}); }, "Unknown argument");
+    check(parse({"--blueprint-algorithm", "staged", "data/test"}).blueprint_algorithm ==
+              BlueprintAlgorithm::Staged &&
+              parse({"--blueprint-algorithm", "unstaged", "data/test"}).blueprint_algorithm ==
+                  BlueprintAlgorithm::Unstaged,
+          "Blueprint algorithm selection must distinguish both placement modes");
+    rejects([&] { parse({"--blueprint-algorithm", "invalid", "data/test"}); },
+            "choose staged or unstaged");
+    rejects([&] { parse({"--validate", "--blueprint-algorithm", "staged", "data/test"}); },
+            "requires blueprint generation");
     check(parse({"--blueprint-size", "62x50", "data/valley_iv"}).blueprint_size ==
               std::make_pair(62, 50),
           "Blueprint size parses separate width and height limits");

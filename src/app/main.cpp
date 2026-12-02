@@ -90,6 +90,8 @@ int main(int argc, char *argv[])
         blueprint_options.compact_seconds = options.compact_seconds;
         blueprint_options.allow_overpasses = options.enkad_directory.empty();
         blueprint_options.blueprint_size = options.blueprint_size;
+        if (options.blueprint_algorithm)
+            blueprint_options.algorithm = *options.blueprint_algorithm;
         BlueprintSolver blueprint_solver(data.facilities, data.region.resources, data.areas,
                                          blueprint_options);
         if (!options.enkad_directory.empty())

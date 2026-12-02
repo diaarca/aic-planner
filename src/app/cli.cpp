@@ -9,7 +9,8 @@ std::string cli_usage()
 {
     return "Usage: aic_planner [--log-level error|warning|info|debug] [--validate] [--no-layouts] "
            "[--list-products] [--product name] [--blueprints-only] [--solve-seconds seconds] "
-           "[--blueprint-size WIDTHxHEIGHT] [--compact-seconds seconds] "
+           "[--blueprint-algorithm staged|unstaged] [--blueprint-size WIDTHxHEIGHT] "
+           "[--compact-seconds seconds] "
            "[--export-enkad directory] [--seed-loop seed] "
            "[--plant-loop plant] [--list-seed-loops] <data_folder>\n";
 }
@@ -72,6 +73,17 @@ CliOptions parse_cli(int argc, const char *const argv[])
         }
         else if (argument == "--product")
             set_target(TargetKind::SaleProduct, value());
+        else if (argument == "--blueprint-algorithm")
+        {
+            const auto algorithm = value();
+            if (algorithm == "staged")
+                options.blueprint_algorithm = BlueprintAlgorithm::Staged;
+            else if (algorithm == "unstaged")
+                options.blueprint_algorithm = BlueprintAlgorithm::Unstaged;
+            else
+                throw std::invalid_argument("Unknown blueprint algorithm '" + algorithm +
+                                            "'; choose staged or unstaged");
+        }
         else if (argument == "--blueprint-size")
         {
             const auto text = value();
@@ -118,6 +130,8 @@ CliOptions parse_cli(int argc, const char *const argv[])
         throw std::invalid_argument("--export-enkad requires blueprint generation");
     if (options.blueprint_size && options.command != Command::Plan)
         throw std::invalid_argument("--blueprint-size requires blueprint generation");
+    if (options.blueprint_algorithm && options.command != Command::Plan)
+        throw std::invalid_argument("--blueprint-algorithm requires blueprint generation");
     if (options.target_kind != TargetKind::SaleProduct)
     {
         if (options.command != Command::Plan)
