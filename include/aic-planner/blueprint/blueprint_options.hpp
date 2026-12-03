@@ -7,8 +7,9 @@ namespace aic
 {
 enum class BlueprintAlgorithm
 {
-    Staged,
-    Unstaged
+    CpSat,
+    CpSatUnstaged,
+    RowExpansion
 };
 
 struct BlueprintOptions
@@ -19,6 +20,6 @@ struct BlueprintOptions
     double compact_seconds = 0.0;
     bool allow_overpasses = true;
     std::optional<std::pair<int, int>> blueprint_size = std::nullopt;
-    BlueprintAlgorithm algorithm = BlueprintAlgorithm::Staged;
+    BlueprintAlgorithm algorithm = BlueprintAlgorithm::CpSat;
 };
 } // namespace aic

@@ -262,14 +262,35 @@ bool BlueprintSolver::is_mineral(const std::string &item) const
     return graph_.is_resource(item);
 }
 
-struct BlueprintSolver::PlacementProblem
+PlacedBlueprintEntity BlueprintSolver::place_entity(const FactoryEntity &entity, int x, int y,
+                                                      int rotation, int instance_index)
 {
-    const std::string &name;
-    const ProductionPlan &plan;
-    const std::map<int, int> &module_pylons;
-    int grid_w, grid_h;
-    bool complex_network, standalone_plant;
-};
+    PlacedBlueprintEntity placed;
+    set_entity_labels(placed, entity);
+    placed.type = entity.type;
+    placed.x = x;
+    placed.y = y;
+    placed.width = rotation % 180 == 0 ? entity.base_w : entity.base_h;
+    placed.height = rotation % 180 == 0 ? entity.base_h : entity.base_w;
+    placed.rotation = (rotation + entity.base_rotation) % 360;
+    placed.is_unloader = entity.is_unloader;
+    placed.code = get_facility_code(entity.type, instance_index);
+    placed.color_code = get_facility_color(entity.type);
+
+    auto add_port = [&](const Port &port, bool input)
+    {
+        auto transformed = rotate_port({port.x, port.y, input, port.fx, port.fy, port.type, ""},
+                                       entity.base_w, entity.base_h, rotation);
+        transformed.x += x;
+        transformed.y += y;
+        placed.ports.push_back(transformed);
+    };
+    for (const auto &port : entity.inputs)
+        add_port(port, true);
+    for (const auto &port : entity.outputs)
+        add_port(port, false);
+    return placed;
+}
 
 bool BlueprintSolver::solve(Product &product, BlueprintLayout &layout)
 {
@@ -375,7 +396,7 @@ bool BlueprintSolver::generate_layout(const PlacementProblem &problem, const Fac
 {
     switch (options_.algorithm)
     {
-    case BlueprintAlgorithm::Staged:
+    case BlueprintAlgorithm::CpSat:
         if (const auto stages = dependency_rows(network);
             !stages.empty() && options_.placement_seconds > 0)
         {
@@ -389,8 +410,10 @@ bool BlueprintSolver::generate_layout(const PlacementProblem &problem, const Fac
             log(LogLevel::Info, problem.name, ": retrying without dependency rows");
         }
         [[fallthrough]];
-    case BlueprintAlgorithm::Unstaged:
+    case BlueprintAlgorithm::CpSatUnstaged:
         return solve_placement(problem, network, {}, layout);
+    case BlueprintAlgorithm::RowExpansion:
+        return solve_row_expansion(problem, network, layout);
     }
     throw std::invalid_argument("Unknown blueprint algorithm");
 }
@@ -1106,46 +1129,18 @@ bool BlueprintSolver::solve_placement(const PlacementProblem &problem, FactoryNe
         std::map<std::string, int> type_instance_count;
         for (int i = 0; i < N; ++i)
         {
-            PlacedBlueprintEntity pe;
-            set_entity_labels(pe, entities[i]);
-            pe.type = entities[i].type;
-            pe.x = SolutionIntegerValue(response, posX[i]);
-            pe.y = SolutionIntegerValue(response, posY[i]);
-            pe.width = SolutionIntegerValue(response, effW[i]);
-            pe.height = SolutionIntegerValue(response, effH[i]);
-            pe.is_unloader = entities[i].is_unloader;
-
-            int inst_idx = type_instance_count[pe.type]++;
-            pe.code = get_facility_code(pe.type, inst_idx);
-            pe.color_code = get_facility_color(pe.type);
-
-            int rot = 0;
+            int rotation = 0;
             for (int r = 0; r < 4; ++r)
-            {
                 if (SolutionBooleanValue(response, rotB[i][r]))
                 {
-                    rot = r * 90;
+                    rotation = r * 90;
                     break;
                 }
-            }
-            pe.rotation = (rot + entities[i].base_rotation) % 360;
-
-            int bw = entities[i].base_w;
-            int bh = entities[i].base_h;
-            auto add_placed_port = [&](const Port &p, bool is_in)
-            {
-                auto placed = rotate_port({p.x, p.y, is_in, p.fx, p.fy, p.type, ""}, bw, bh, rot);
-                placed.x += pe.x;
-                placed.y += pe.y;
-                pe.ports.push_back(placed);
-            };
-
-            for (const auto &in_p : entities[i].inputs)
-                add_placed_port(in_p, true);
-            for (const auto &out_p : entities[i].outputs)
-                add_placed_port(out_p, false);
-
-            layout.entities.push_back(pe);
+            const auto &entity = entities[i];
+            layout.entities.push_back(
+                place_entity(entity, SolutionIntegerValue(response, posX[i]),
+                             SolutionIntegerValue(response, posY[i]), rotation,
+                             type_instance_count[entity.type]++));
         }
 
         fix_plant_paths(network, layout, standalone_plant);

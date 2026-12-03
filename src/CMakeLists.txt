@@ -6,6 +6,7 @@ set(PLANNER_LIB_SOURCES
     blueprint/conveyor_router.cpp
     blueprint/plant_module.cpp
     blueprint/power_coverage.cpp
+    blueprint/row_expansion.cpp
     data/area.cpp
     data/dataset.cpp
     data/facility.cpp

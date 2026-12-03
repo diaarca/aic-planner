@@ -13,6 +13,7 @@
 namespace aic
 {
 struct FactoryNetwork;
+struct FactoryEntity;
 
 enum class BlueprintStatus
 {
@@ -47,11 +48,22 @@ class BlueprintSolver
     };
     std::map<std::string, RoutedLayout> routed_layouts_;
 
-    struct PlacementProblem;
+    struct PlacementProblem
+    {
+        const std::string &name;
+        const ProductionPlan &plan;
+        const std::map<int, int> &module_pylons;
+        int grid_w, grid_h;
+        bool complex_network, standalone_plant;
+    };
     bool generate_layout(const PlacementProblem &problem, const FactoryNetwork &network,
                          BlueprintLayout &layout);
+    bool solve_row_expansion(const PlacementProblem &problem, FactoryNetwork network,
+                             BlueprintLayout &layout);
     bool solve_placement(const PlacementProblem &problem, FactoryNetwork network,
                          const std::map<int, std::vector<int>> &stages, BlueprintLayout &layout);
+    static PlacedBlueprintEntity place_entity(const FactoryEntity &entity, int x, int y,
+                                               int rotation, int instance_index);
     bool is_mineral(const std::string &item) const;
 };
 

@@ -81,14 +81,16 @@ void command_line()
         },
         "requires blueprint generation");
     rejects([&] { parse({"--share-crops", "data/valley_iv"}); }, "Unknown argument");
-    check(parse({"--blueprint-algorithm", "staged", "data/test"}).blueprint_algorithm ==
-              BlueprintAlgorithm::Staged &&
-              parse({"--blueprint-algorithm", "unstaged", "data/test"}).blueprint_algorithm ==
-                  BlueprintAlgorithm::Unstaged,
-          "Blueprint algorithm selection must distinguish both placement modes");
+    check(parse({"--blueprint-algorithm", "cp-sat", "data/test"}).blueprint_algorithm ==
+              BlueprintAlgorithm::CpSat &&
+              parse({"--blueprint-algorithm", "cp-sat-unstaged", "data/test"}).blueprint_algorithm ==
+                  BlueprintAlgorithm::CpSatUnstaged &&
+              parse({"--blueprint-algorithm", "row-expansion", "data/test"}).blueprint_algorithm ==
+                  BlueprintAlgorithm::RowExpansion,
+          "Blueprint algorithm selection must distinguish the placement modes");
     rejects([&] { parse({"--blueprint-algorithm", "invalid", "data/test"}); },
-            "choose staged or unstaged");
-    rejects([&] { parse({"--validate", "--blueprint-algorithm", "staged", "data/test"}); },
+            "choose cp-sat");
+    rejects([&] { parse({"--validate", "--blueprint-algorithm", "cp-sat", "data/test"}); },
             "requires blueprint generation");
     check(parse({"--blueprint-size", "62x50", "data/valley_iv"}).blueprint_size ==
               std::make_pair(62, 50),
@@ -862,6 +864,26 @@ void blueprint(const Dataset &fixture)
               "Conveyor outside blueprint");
     }
 }
+
+void narrow_row_expansion(const Dataset &fixture)
+{
+    BlueprintOptions options;
+    options.algorithm = BlueprintAlgorithm::RowExpansion;
+    options.blueprint_size = {15, 30};
+    BlueprintSolver solver(fixture.facilities, fixture.region.resources, fixture.areas, options);
+    Product target;
+    target.name = "sc_valley_battery";
+    BlueprintLayout layout;
+    check(solver.solve(target, layout) && layout.is_conveyor_feasible &&
+              layout.bounding_width == 15 && layout.depot_length == 15 &&
+              layout.bounding_height <= 30 && layout.output_per_minute == 6,
+          "Row expansion must route a full-speed battery factory at the depot width");
+    for (const auto &entity : layout.entities)
+        if (entity.is_unloader)
+            check(entity.y + entity.height == layout.bounding_height,
+                  "Unloaders must stay on the depot edge during row expansion");
+}
+
 int main(int argc, char **argv)
 {
     try
@@ -902,6 +924,7 @@ int main(int argc, char **argv)
         powered_blueprint(imported);
         regional_model();
         blueprint(fixture);
+        narrow_row_expansion(fixture);
         std::cout << "Planner regression checks passed\n";
         return 0;
     }

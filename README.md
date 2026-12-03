@@ -4,7 +4,7 @@
 
 Generate factory blueprints and optimize regional production for the Automated Industry Complex in **Arknights: Endfield**.
 
-The C++17 planner uses OR-Tools CP-SAT to place machines, route conveyors, and choose a regional production mix under resource, power, storage, and space constraints. Game data is imported separately, so planning works offline.
+The C++17 planner uses OR-Tools for material planning, facility placement, power coverage, and regional optimization. It uses a grid router for conveyors. Game data is imported separately, so planning works offline.
 
 ## Blueprint examples
 
@@ -90,9 +90,11 @@ Run without `--no-layouts` to show the terminal factory maps. Diagnostics go to 
 
 `--validate` checks inputs and material balances without running placement. Invalid datasets and unsupported explicitly selected recipe chains fail validation. With automatic recipes, unsupported targets are reported and counted. Ordinary planning skips unsupported targets and fails if no blueprint can be generated or the regional solve fails. Use `--blueprints-only` to require successful placement and routing for every requested target.
 
-After routing, the planner closes gaps by removing rows or columns that only carry straight belt crossings. Use `--compact-seconds` to give each routed blueprint extra time for local rerouting and alternative placements. The planner ranks valid layouts by footprint area, then by belt length, and uses the selected dimensions for regional placement.
+The default `--blueprint-algorithm cp-sat` tries placement in dependency rows and retries without them when needed. Use `--blueprint-algorithm cp-sat-unstaged` to start directly without the rows.
 
-The default `--blueprint-algorithm staged` first groups machines into rows by dependency depth from the depot. It orders each row by its downstream ports and reserves wider conveyor lanes next to rows with many machines. If this search cannot route a layout within its time budget, the planner retries without the dependency rows. Use `--blueprint-algorithm unstaged` to start directly with that search. Both modes use the same production network and conveyor router.
+`--blueprint-algorithm row-expansion` packs each dependency level with minimal spacing, then adds vertical room for belts and pylons before widening. The starting width is the larger of the depot frontage and the widest machine or fixed plant module. The search uses routing conflicts to choose individual gaps to expand. Both placement algorithms use the same conveyor router and power coverage check.
+
+After routing, the planner closes gaps by removing rows or columns that only carry straight belt crossings. `--compact-seconds` gives the planner extra time to improve the first feasible layout. CP-SAT prioritizes footprint area and then belt length. Row expansion prioritizes width along the depot edge, then area and belt length. The regional solver uses the selected dimensions.
 
 During a run, products with matching facility geometry and conveyor connections share a routed layout. Each product keeps its own recipes, item labels, throughput, and startup stock.
 
@@ -142,7 +144,7 @@ Inspect every imported regional sale price without running placement:
 - `data/valley_iv` uses every imported permanent sale product for Valley IV (14 in the checked-in snapshot), with prices and fuel specifications loaded from the shared catalog. Outposts default to maximum permanent unlocks. Area capacities and resource budgets are inherited project settings; infrastructure counts are not populated.
 - `region.json` stores external supplies, base power, inventory capacity, catalog location, and market region ID. `areas.json` stores building areas and depot segments. Catalog-backed markets derive targets, prices, and fuel data automatically. Self-contained test fixtures retain `products.json`, `fuels.json`, and `facilities.json`.
 
-The planner supports single-output solid-item recipes with multiple ingredients and productive recycling loops. The checked-in Valley IV dataset generates blueprints for all 14 sale products. Per-machine flow allocation checks belt capacities and distinct ports, including parallel belts. Pipe, environmental, and multiple-output mechanics remain unsupported.
+The planner supports single-output solid-item recipes with multiple ingredients and productive recycling loops. The default CP-SAT algorithm generates blueprints for all 14 sale products in the checked-in Valley IV dataset. Per-machine flow allocation checks belt capacities and distinct ports, including parallel belts. Pipe, environmental, and multiple-output mechanics remain unsupported.
 
 Valley IV blueprints include Electric Pylons to cover facilities marked as requiring power. The planner models a facility as covered when at least one footprint tile lies inside a pylon's 12×12 supply area. Pylons auto-connect in the Core AIC Area. Connect them to the grid where manual power transmission is required.
 

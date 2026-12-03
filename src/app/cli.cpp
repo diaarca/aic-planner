@@ -9,7 +9,8 @@ std::string cli_usage()
 {
     return "Usage: aic_planner [--log-level error|warning|info|debug] [--validate] [--no-layouts] "
            "[--list-products] [--product name] [--blueprints-only] [--solve-seconds seconds] "
-           "[--blueprint-algorithm staged|unstaged] [--blueprint-size WIDTHxHEIGHT] "
+           "[--blueprint-algorithm cp-sat|cp-sat-unstaged|row-expansion] "
+           "[--blueprint-size WIDTHxHEIGHT] "
            "[--compact-seconds seconds] "
            "[--export-enkad directory] [--seed-loop seed] "
            "[--plant-loop plant] [--list-seed-loops] <data_folder>\n";
@@ -76,13 +77,15 @@ CliOptions parse_cli(int argc, const char *const argv[])
         else if (argument == "--blueprint-algorithm")
         {
             const auto algorithm = value();
-            if (algorithm == "staged")
-                options.blueprint_algorithm = BlueprintAlgorithm::Staged;
-            else if (algorithm == "unstaged")
-                options.blueprint_algorithm = BlueprintAlgorithm::Unstaged;
+            if (algorithm == "cp-sat" || algorithm == "staged")
+                options.blueprint_algorithm = BlueprintAlgorithm::CpSat;
+            else if (algorithm == "cp-sat-unstaged" || algorithm == "unstaged")
+                options.blueprint_algorithm = BlueprintAlgorithm::CpSatUnstaged;
+            else if (algorithm == "row-expansion")
+                options.blueprint_algorithm = BlueprintAlgorithm::RowExpansion;
             else
                 throw std::invalid_argument("Unknown blueprint algorithm '" + algorithm +
-                                            "'; choose staged or unstaged");
+                                            "'; choose cp-sat, cp-sat-unstaged, or row-expansion");
         }
         else if (argument == "--blueprint-size")
         {
