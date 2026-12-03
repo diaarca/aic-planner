@@ -435,7 +435,7 @@ void BlueprintLayout::print() const
                   << " | Pos: (" << std::setw(2) << e.x << "," << std::setw(2) << e.y << ")";
         if (e.is_unloader)
         {
-            std::cout << " [Mineral: " << e.mineral << "]";
+            std::cout << " [Depot item: " << e.mineral << "]";
         }
         if (!e.seed_loop.empty())
             std::cout << " | Seed loop: " << e.seed_loop;
@@ -481,6 +481,10 @@ void Solver::display_solution()
     std::cout << "Objective Value (Net Value per Minute): "
               << (response_.objective_value() / static_cast<double>(obj_scale_factor_))
               << std::endl;
+    if (response_.status() == CpSolverStatus::FEASIBLE)
+        std::cout << "Objective Upper Bound (Net Value per Minute): "
+                  << (response_.best_objective_bound() / static_cast<double>(obj_scale_factor_))
+                  << '\n';
 
     std::cout << "\n--- Production Plan (units per minute) ---" << std::endl;
     for (size_t p = 0; p < products_.size(); ++p)
@@ -493,6 +497,34 @@ void Solver::display_solution()
                 total_factories += SolutionIntegerValue(response_, factories_in_area_[p][a]);
             std::cout << products_[p].name << ": " << produced << " units ["
                       << total_factories << " factories]" << std::endl;
+        }
+    }
+
+    std::map<std::string, double> crop_demand;
+    for (size_t p = 0; p < products_.size(); ++p)
+    {
+        int64_t copies = 0;
+        for (const auto &count : factories_in_area_[p])
+            copies += SolutionIntegerValue(response_, count);
+        for (const auto &[crop, rate] : products_[p].depot_plant_rates)
+            crop_demand[crop] += copies * rate;
+    }
+    if (!crop_demand.empty())
+    {
+        std::cout << "\n--- Depot Plant Supply (units per minute) ---\n";
+        for (const auto &[crop, demand] : crop_demand)
+        {
+            int64_t loops = 0;
+            double output = 0;
+            for (size_t p = 0; p < products_.size(); ++p)
+                if (products_[p].name == crop)
+                {
+                    for (const auto &count : factories_in_area_[p])
+                        loops += SolutionIntegerValue(response_, count);
+                    output = loops * product_layouts_.at(crop).output_per_minute;
+                }
+            std::cout << crop << ": " << loops << " loops [" << demand << " depot demand / "
+                      << output << " capacity]\n";
         }
     }
 

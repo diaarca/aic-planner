@@ -16,6 +16,7 @@
 #include <optional>
 #include <queue>
 #include <random>
+#include <stdexcept>
 #include <tuple>
 
 namespace aic
@@ -32,7 +33,7 @@ struct LayoutSignature
     std::vector<int> entity_order, stream_order;
 };
 
-LayoutSignature layout_signature(const FactoryNetwork &network, const RecipeGraph &graph,
+LayoutSignature layout_signature(const FactoryNetwork &network, const ProductionPlan &plan,
                                  int grid_width, int grid_height, bool complex,
                                  bool standalone_plant)
 {
@@ -96,7 +97,8 @@ LayoutSignature layout_signature(const FactoryNetwork &network, const RecipeGrap
                 : loop_ids.emplace(entity.seed_loop, canonical_id(id)).first->second;
         machines.push_back({entity.type, entity.base_w, entity.base_h, entity.base_rotation,
                             entity.is_unloader, entity.needs_power,
-                            graph.is_resource(entity.item_consumed), entity.loop_role, loop_id,
+                            plan.external_rates.count(entity.item_consumed) != 0, entity.loop_role,
+                            loop_id,
                             canonical_id(entity.loop_partner), canonical_id(entity.loop_harvest),
                             port_geometry(entity.inputs), port_geometry(entity.outputs)});
     }
@@ -256,34 +258,54 @@ BlueprintSolver::BlueprintSolver(const std::vector<Facility> &facilities,
         electric_pylon_ = &*pylon;
 }
 
-bool BlueprintSolver::is_mineral(const std::string &item) const
+PlacedBlueprintEntity BlueprintSolver::place_entity(const FactoryEntity &entity, int x, int y,
+                                                      int rotation, int instance_index)
 {
-    return graph_.is_resource(item);
-}
+    PlacedBlueprintEntity placed;
+    set_entity_labels(placed, entity);
+    placed.type = entity.type;
+    placed.x = x;
+    placed.y = y;
+    placed.width = rotation % 180 == 0 ? entity.base_w : entity.base_h;
+    placed.height = rotation % 180 == 0 ? entity.base_h : entity.base_w;
+    placed.rotation = (rotation + entity.base_rotation) % 360;
+    placed.is_unloader = entity.is_unloader;
+    placed.code = get_facility_code(entity.type, instance_index);
+    placed.color_code = get_facility_color(entity.type);
 
-struct BlueprintSolver::PlacementProblem
-{
-    const std::string &name;
-    const ProductionPlan &plan;
-    const std::map<int, int> &module_pylons;
-    int grid_w, grid_h;
-    bool complex_network, standalone_plant;
-};
+    auto add_port = [&](const Port &port, bool input)
+    {
+        auto transformed = rotate_port({port.x, port.y, input, port.fx, port.fy, port.type, ""},
+                                       entity.base_w, entity.base_h, rotation);
+        transformed.x += x;
+        transformed.y += y;
+        placed.ports.push_back(transformed);
+    };
+    for (const auto &port : entity.inputs)
+        add_port(port, true);
+    for (const auto &port : entity.outputs)
+        add_port(port, false);
+    return placed;
+}
 
 bool BlueprintSolver::solve(Product &product, BlueprintLayout &layout)
 {
     layout = BlueprintLayout{};
     status_ = BlueprintStatus::Infeasible;
     const auto &blueprint_name = product.name;
-    const auto plan = graph_.plan_target(product.name);
+    const auto plan = graph_.plan_target(product.name, options_.depot_plants);
     layout.output_per_minute = plan.target_rate * 60;
     layout.startup_items = plan.startup_items;
     layout.startup_stock = plan.startup_stock;
     product.production_time = 1.0 / plan.target_rate;
     product.mineral_consumption.clear();
+    product.depot_plant_rates.clear();
     product.factory_facilities.clear();
     for (const auto &[item, rate] : plan.external_rates)
-        product.mineral_consumption[item] = rate / plan.target_rate;
+        if (plan.depot_plants.count(item))
+            product.depot_plant_rates[item] = rate * 60;
+        else
+            product.mineral_consumption[item] = rate / plan.target_rate;
     for (const auto &step : plan.steps)
         product.factory_facilities[step.facility->name] += step.instances;
     auto network = build_factory_network(plan, product.name, graph_.facility("protocol_stash"),
@@ -297,10 +319,6 @@ bool BlueprintSolver::solve(Product &product, BlueprintLayout &layout)
         entities[entities[module_pylons.begin()->first].loop_harvest].item_produced == product.name;
     product.factory_facilities["protocol_stash"] = 1;
     product.factory_facilities["unloader"] = network.total_unloaders;
-    for (const auto &item : plan.startup_items)
-        log(LogLevel::Info, blueprint_name, ": initialize recycling with ",
-            plan.startup_stock.at(item), " x ", item, " in the seed-picking units (once)");
-
     // Determine grid bounds from area
     int grid_w = 30;
     int grid_h = 30;
@@ -328,6 +346,11 @@ bool BlueprintSolver::solve(Product &product, BlueprintLayout &layout)
 
     auto finish = [&]
     {
+        if (options_.algorithm == BlueprintAlgorithm::RowExpansion)
+            add_plant_transit_stock(network, layout);
+        for (const auto &item : layout.startup_items)
+            log(LogLevel::Info, blueprint_name, ": initialize recycling with ",
+                layout.startup_stock.at(item), " x ", item, " in the seed-picking units (once)");
         product.factory_width = layout.bounding_width;
         product.factory_height = layout.bounding_height;
         product.factory_depot = layout.depot_length;
@@ -338,7 +361,7 @@ bool BlueprintSolver::solve(Product &product, BlueprintLayout &layout)
         return true;
     };
     auto signature =
-        layout_signature(network, graph_, grid_w, grid_h, complex_network, standalone_plant);
+        layout_signature(network, plan, grid_w, grid_h, complex_network, standalone_plant);
     if (const auto found = routed_layouts_.find(signature.key); found != routed_layouts_.end())
     {
         const auto &cached = found->second;
@@ -361,18 +384,7 @@ bool BlueprintSolver::solve(Product &product, BlueprintLayout &layout)
 
     const PlacementProblem problem{
         blueprint_name, plan, module_pylons, grid_w, grid_h, complex_network, standalone_plant};
-    const auto stages = dependency_rows(network);
-    bool solved = false;
-    if (!stages.empty() && options_.placement_seconds > 0)
-    {
-        auto staged_layout = layout;
-        solved = solve_placement(problem, network, stages, staged_layout);
-        if (solved)
-            layout = std::move(staged_layout);
-        else
-            log(LogLevel::Info, blueprint_name, ": retrying without dependency rows");
-    }
-    if (!solved && !solve_placement(problem, network, {}, layout))
+    if (!generate_layout(problem, network, layout))
         return false;
     routed_layouts_.emplace(
         std::move(signature.key),
@@ -380,10 +392,39 @@ bool BlueprintSolver::solve(Product &product, BlueprintLayout &layout)
     return finish();
 }
 
+bool BlueprintSolver::generate_layout(const PlacementProblem &problem, const FactoryNetwork &network,
+                                      BlueprintLayout &layout)
+{
+    switch (options_.algorithm)
+    {
+    case BlueprintAlgorithm::CpSatGrouped:
+        if (const auto stages = dependency_rows(network);
+            !stages.empty() && options_.placement_seconds > 0)
+        {
+            log(LogLevel::Debug, problem.name, ": trying dependency rows");
+            auto candidate = layout;
+            if (solve_placement(problem, network, stages, candidate))
+            {
+                layout = std::move(candidate);
+                return true;
+            }
+            log(LogLevel::Info, problem.name, ": retrying without dependency rows");
+        }
+        [[fallthrough]];
+    case BlueprintAlgorithm::CpSat:
+        return solve_placement(problem, network, {}, layout);
+    case BlueprintAlgorithm::RowExpansion:
+        return solve_row_expansion(problem, network, layout);
+    }
+    throw std::invalid_argument("Unknown blueprint algorithm");
+}
+
 bool BlueprintSolver::solve_placement(const PlacementProblem &problem, FactoryNetwork network,
                                       const std::map<int, std::vector<int>> &stages,
                                       BlueprintLayout &layout)
 {
+    const auto depot_input = [&](const std::string &item)
+    { return problem.plan.external_rates.count(item) != 0; };
     const auto &blueprint_name = problem.name;
     const auto &plan = problem.plan;
     const auto &module_pylons = problem.module_pylons;
@@ -532,7 +573,7 @@ bool BlueprintSolver::solve_placement(const PlacementProblem &problem, FactoryNe
                 if (standalone_plant)
                     continue;
                 const bool both_primary =
-                    is_mineral(entities[i].item_consumed) && is_mineral(entities[j].item_consumed);
+                    depot_input(entities[i].item_consumed) && depot_input(entities[j].item_consumed);
                 const int horizontal_gap = both_primary ? 0 : 2;
                 const int vertical_gap = 3;
                 const auto left = model.NewBoolVar(), right = model.NewBoolVar();
@@ -607,7 +648,7 @@ bool BlueprintSolver::solve_placement(const PlacementProblem &problem, FactoryNe
     {
         if (!ent.is_unloader && ent.type != "protocol_stash" && ent.id != root_entity_id)
         {
-            if (ent.loop_role == SeedLoopRole::None && is_mineral(ent.item_consumed))
+            if (ent.loop_role == SeedLoopRole::None && depot_input(ent.item_consumed))
             {
                 primary_consumer_ids.push_back(ent.id);
                 primary_total_w += ent.base_w;
@@ -909,7 +950,7 @@ bool BlueprintSolver::solve_placement(const PlacementProblem &problem, FactoryNe
         std::function<int(const std::string &, std::set<std::string>)> depth;
         depth = [&](const std::string &item, std::set<std::string> path) -> int
         {
-            if (is_mineral(item) || !path.insert(item).second)
+            if (depot_input(item) || !path.insert(item).second)
                 return 0;
             int value = 0;
             for (const auto &step : plan.steps)
@@ -1091,46 +1132,18 @@ bool BlueprintSolver::solve_placement(const PlacementProblem &problem, FactoryNe
         std::map<std::string, int> type_instance_count;
         for (int i = 0; i < N; ++i)
         {
-            PlacedBlueprintEntity pe;
-            set_entity_labels(pe, entities[i]);
-            pe.type = entities[i].type;
-            pe.x = SolutionIntegerValue(response, posX[i]);
-            pe.y = SolutionIntegerValue(response, posY[i]);
-            pe.width = SolutionIntegerValue(response, effW[i]);
-            pe.height = SolutionIntegerValue(response, effH[i]);
-            pe.is_unloader = entities[i].is_unloader;
-
-            int inst_idx = type_instance_count[pe.type]++;
-            pe.code = get_facility_code(pe.type, inst_idx);
-            pe.color_code = get_facility_color(pe.type);
-
-            int rot = 0;
+            int rotation = 0;
             for (int r = 0; r < 4; ++r)
-            {
                 if (SolutionBooleanValue(response, rotB[i][r]))
                 {
-                    rot = r * 90;
+                    rotation = r * 90;
                     break;
                 }
-            }
-            pe.rotation = (rot + entities[i].base_rotation) % 360;
-
-            int bw = entities[i].base_w;
-            int bh = entities[i].base_h;
-            auto add_placed_port = [&](const Port &p, bool is_in)
-            {
-                auto placed = rotate_port({p.x, p.y, is_in, p.fx, p.fy, p.type, ""}, bw, bh, rot);
-                placed.x += pe.x;
-                placed.y += pe.y;
-                pe.ports.push_back(placed);
-            };
-
-            for (const auto &in_p : entities[i].inputs)
-                add_placed_port(in_p, true);
-            for (const auto &out_p : entities[i].outputs)
-                add_placed_port(out_p, false);
-
-            layout.entities.push_back(pe);
+            const auto &entity = entities[i];
+            layout.entities.push_back(
+                place_entity(entity, SolutionIntegerValue(response, posX[i]),
+                             SolutionIntegerValue(response, posY[i]), rotation,
+                             type_instance_count[entity.type]++));
         }
 
         fix_plant_paths(network, layout, standalone_plant);

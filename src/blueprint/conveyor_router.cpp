@@ -291,6 +291,17 @@ RoutingResult route_conveyors(BlueprintLayout &layout, std::vector<StreamLink> &
                 all_port_access_cells.count(cell));
     };
 
+    std::vector<int> blocked_streams;
+    for (size_t index = 0; index < stream_endpoints.size(); ++index)
+    {
+        const auto &endpoint = stream_endpoints[index];
+        if (!endpoint.valid || blocked(endpoint.start_pt.first, endpoint.start_pt.second, index) ||
+            blocked(endpoint.target_pt.first, endpoint.target_pt.second, index))
+            blocked_streams.push_back(index);
+    }
+    if (!blocked_streams.empty())
+        return {false, std::move(blocked_streams), {}};
+
     struct Parent
     {
         int x, y, layer, dir;
@@ -312,7 +323,6 @@ RoutingResult route_conveyors(BlueprintLayout &layout, std::vector<StreamLink> &
         std::pair<int, int> target_pt = ep.target_pt;
         int d_from_src = ep.dir_from_src_port;
         int d_to_dst = ep.dir_to_dst_port;
-
         if (!streams[s_idx].fixed_path.empty())
         {
             const auto &fixed = streams[s_idx].fixed_path;
