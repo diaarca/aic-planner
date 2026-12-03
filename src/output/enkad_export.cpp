@@ -63,10 +63,14 @@ const std::map<std::string, int> recipe_ids = {
     {"tools_proc_battery_2_1", 71},
     {"tools_proc_battery_3_1", 35},
 };
-const std::map<std::string, int> resource_ids = {
+const std::map<std::string, int> depot_item_ids = {
     {"amethyst_ore", 16},
+    {"buckflower", 44},
+    {"citrome", 45},
     {"ferrium_ore", 63},
+    {"item_plant_bbflower_1", 14},
     {"originium_ore", 53},
+    {"sandleaf", 46},
 };
 constexpr int building_type = 0;
 constexpr int belt_type = 1;
@@ -119,7 +123,7 @@ json enkad_blueprint(const BlueprintLayout &layout, const std::vector<Facility> 
         auto ports = json::array();
         if (placed.is_unloader)
             ports.push_back({{"portIndex", 0},
-                             {"itemId", require_id(resource_ids, placed.mineral, "resource")}});
+                             {"itemId", require_id(depot_item_ids, placed.mineral, "depot item")}});
         entities.push_back(entity(building_type, require_id(building_ids, facility->id, "building"),
                                   layout.bounding_width - placed.x - placed.width,
                                   layout.bounding_height - placed.y - placed.height, "building",

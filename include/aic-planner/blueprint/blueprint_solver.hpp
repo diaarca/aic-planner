@@ -64,7 +64,6 @@ class BlueprintSolver
                          const std::map<int, std::vector<int>> &stages, BlueprintLayout &layout);
     static PlacedBlueprintEntity place_entity(const FactoryEntity &entity, int x, int y,
                                                int rotation, int instance_index);
-    bool is_mineral(const std::string &item) const;
 };
 
 } // namespace aic

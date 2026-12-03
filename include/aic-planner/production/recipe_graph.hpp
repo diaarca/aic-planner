@@ -34,6 +34,7 @@ struct ProductionPlan
     double target_rate = 0;
     std::vector<ProductionStep> steps;
     std::map<std::string, double> external_rates;
+    std::set<std::string> depot_plants;
     std::vector<std::string> startup_items;
     std::map<std::string, int> startup_stock;
 };
@@ -48,7 +49,7 @@ class RecipeGraph
     const Facility &facility(const std::string &name) const;
     bool is_resource(const std::string &item) const;
     std::vector<SeedLoopSpec> seed_loops() const;
-    ProductionPlan plan_target(const std::string &target) const;
+    ProductionPlan plan_target(const std::string &target, bool depot_plants = false) const;
     void validate_target(const std::string &item) const;
 
   private:

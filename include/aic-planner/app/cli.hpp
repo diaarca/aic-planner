@@ -31,6 +31,7 @@ struct CliOptions
     std::string enkad_directory;
     bool no_layouts = false;
     bool blueprints_only = false;
+    std::optional<bool> depot_plants;
     double solve_seconds = 30.0;
     double compact_seconds = 0.0;
     std::optional<std::pair<int, int>> blueprint_size;

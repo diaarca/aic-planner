@@ -72,17 +72,20 @@ void Solver::instantiate_variables()
     for (size_t p = 0; p < products_.size(); ++p)
     {
         const auto &layout = product_layouts_.at(products_[p].name);
-        if (layout.bounding_width <= 0 || layout.bounding_height <= 0 || layout.depot_length <= 0)
+        if (layout.bounding_width <= 0 || layout.bounding_height <= 0 || layout.depot_length < 0)
             throw std::invalid_argument("Invalid blueprint bounds for " + products_[p].name);
         int64_t total_factories = 0;
         for (const auto &area : areas_)
         {
             const int64_t by_area = static_cast<int64_t>(area.pac_width * area.pac_height) /
                                     (layout.bounding_width * layout.bounding_height);
-            const int64_t by_depot =
-                static_cast<int64_t>(area.pac_depot_width + area.pac_depot_height) /
-                layout.depot_length;
-            const int64_t capacity = std::min(by_area, by_depot);
+            int64_t capacity = by_area;
+            if (layout.depot_length > 0)
+            {
+                const auto frontage =
+                    static_cast<int64_t>(area.pac_depot_width + area.pac_depot_height);
+                capacity = std::min(capacity, frontage / layout.depot_length);
+            }
             factory_bounds[p].push_back(capacity);
             total_factories += capacity;
         }
@@ -91,6 +94,8 @@ void Solver::instantiate_variables()
         const bool fuel =
             std::any_of(fuels_.begin(), fuels_.end(),
                         [&](const Fuel &value) { return value.name == products_[p].name; });
+        if (products_[p].internal_supply_only)
+            capacity_rate = 0;
         production_bounds.push_back(fuel ? capacity_rate
                                          : std::min(capacity_rate, max_inventory_rate));
     }
@@ -129,32 +134,27 @@ void Solver::instantiate_area_slots()
     {
         // Dynamic upper bound on slots based on the smallest candidate
         // blueprint
-        int min_blueprint_area = std::numeric_limits<int>::max();
-        int min_blueprint_depot = std::numeric_limits<int>::max();
-        int min_blueprint_min_dim = std::numeric_limits<int>::max();
+        const int no_blueprint = std::numeric_limits<int>::max();
+        int min_attached_area = no_blueprint, min_free_area = no_blueprint;
+        int min_blueprint_depot = no_blueprint;
+        int min_blueprint_min_dim = no_blueprint;
 
         for (const auto &[name, layout] : product_layouts_)
         {
             int area = layout.bounding_width * layout.bounding_height;
-            if (area > 0 && area < min_blueprint_area)
+            if (layout.depot_length > 0)
             {
-                min_blueprint_area = area;
+                min_attached_area = std::min(min_attached_area, area);
+                min_blueprint_depot = std::min(min_blueprint_depot, layout.depot_length);
             }
-            if (layout.depot_length > 0 && layout.depot_length < min_blueprint_depot)
-            {
-                min_blueprint_depot = layout.depot_length;
-            }
+            else
+                min_free_area = std::min(min_free_area, area);
             int min_d = std::min(layout.bounding_width, layout.bounding_height);
             if (min_d > 0 && min_d < min_blueprint_min_dim)
             {
                 min_blueprint_min_dim = min_d;
             }
         }
-        if (min_blueprint_area == std::numeric_limits<int>::max() || min_blueprint_area <= 0)
-        {
-            min_blueprint_area = 1;
-        }
-
         for (size_t a = 0; a < areas_.size(); ++a)
         {
             int W_a = areas_[a].pac_width;
@@ -162,26 +162,19 @@ void Solver::instantiate_area_slots()
             if (W_a <= 0 || H_a <= 0)
                 continue;
 
-            // Compute dynamic slot capacity K_a based on area footprint and
-            // depot length
-            int max_by_area = (W_a * H_a) / min_blueprint_area;
+            const int area = W_a * H_a;
             int total_depot =
                 static_cast<int>(areas_[a].pac_depot_width + areas_[a].pac_depot_height);
 
-            int K = max_by_area;
-            if (min_blueprint_depot > 0 && min_blueprint_depot != std::numeric_limits<int>::max())
+            int attached = 0;
+            if (min_attached_area != no_blueprint)
+                attached = std::min(area / min_attached_area, total_depot / min_blueprint_depot);
+            int K = attached;
+            if (min_free_area != no_blueprint)
             {
-                if (total_depot > 0)
-                {
-                    int max_by_depot = total_depot / min_blueprint_depot;
-                    K = std::min(K, max_by_depot);
-                }
-                else
-                {
-                    // If factories require depots but area has 0 depot length,
-                    // 0 can fit
-                    K = 0;
-                }
+                // The relaxed area bound is maximized at zero or the maximum attached count.
+                const int remaining = attached ? area - attached * min_attached_area : area;
+                K = std::max(area / min_free_area, attached + remaining / min_free_area);
             }
             if (min_blueprint_min_dim != std::numeric_limits<int>::max() &&
                 std::max(W_a, H_a) < min_blueprint_min_dim)
@@ -317,18 +310,46 @@ void Solver::declare_production_constraints()
         cp_model_.AddLessOrEqual(c_mineral, mineral_limit);
     }
 
-    // Factory Capacity Constraint
+    // Reserve enough plant output to run every installed consumer at its blueprint rate.
+    constexpr int64_t rate_scale = 1'000'000;
+    std::map<std::string, LinearExpr> crop_demand;
+    for (size_t p = 0; p < products_.size(); ++p)
+        for (const auto &[crop, rate] : products_[p].depot_plant_rates)
+            for (const auto &copies : factories_in_area_[p])
+                crop_demand[crop] += LinearExpr::Term(
+                    copies, static_cast<int64_t>(std::ceil(rate * rate_scale - 1e-7)));
+
+    // Each factory copy must contribute to production or the regional crop balance.
+    constexpr int64_t factory_capacity = 60 * rate_scale;
     for (size_t p = 0; p < products_.size(); ++p)
     {
-        LinearExpr c_nb_factory;
-        c_nb_factory += LinearExpr::Term(
-            qty_produced_[p],
-            static_cast<int64_t>(std::ceil(products_[p].production_time * 1000000 - 1e-7)));
-        for (size_t a = 0; a < areas_.size(); ++a)
+        const auto production_time = static_cast<int64_t>(
+            std::ceil(products_[p].production_time * rate_scale - 1e-7));
+        const auto spare_capacity = factory_capacity * LinearExpr::Sum(factories_in_area_[p]) -
+                                    LinearExpr::Term(qty_produced_[p], production_time);
+        if (crop_demand.count(products_[p].name))
+            cp_model_.AddGreaterOrEqual(spare_capacity, 0);
+        else
+            cp_model_.AddLinearConstraint(spare_capacity, Domain(0, factory_capacity - 1));
+    }
+
+    for (const auto &[crop, demand] : crop_demand)
+    {
+        const auto supplier = product_map.find(crop);
+        if (supplier == product_map.end())
         {
-            c_nb_factory += LinearExpr::Term(factories_in_area_[p][a], -60000000);
+            cp_model_.AddEquality(demand, 0);
+            continue;
         }
-        cp_model_.AddLessOrEqual(c_nb_factory, 0);
+        const size_t p = supplier->second;
+        const auto capacity = static_cast<int64_t>(std::floor(
+            product_layouts_.at(crop).output_per_minute * rate_scale + 1e-7));
+        if (capacity <= 0)
+            throw std::invalid_argument("Invalid depot plant output rate for " + crop);
+        auto surplus = LinearExpr::Term(qty_produced_[p], -rate_scale) - demand;
+        for (const auto &copies : factories_in_area_[p])
+            surplus += LinearExpr::Term(copies, capacity);
+        cp_model_.AddLinearConstraint(surplus, Domain(0, capacity - 1));
     }
 }
 
@@ -385,6 +406,19 @@ void Solver::declare_area_constraints()
         std::vector<IntervalVar> x_intervals;
         std::vector<IntervalVar> y_intervals;
         std::vector<IntVar> slot_types;
+        const std::map<int, int> depot_capacity{{0, has_top_depot ? top_x2 - top_x1 + 1 : 0},
+                                                {90, has_right_depot ? right_y2 - right_y1 + 1 : 0},
+                                                {180, has_bottom_depot ? bot_x2 - bot_x1 + 1 : 0},
+                                                {270, has_left_depot ? left_y2 - left_y1 + 1 : 0}};
+        std::map<int, LinearExpr> depot_usage;
+        LinearExpr used_area;
+        for (size_t p = 0; p < products_.size(); ++p)
+        {
+            const auto &layout = product_layouts_.at(products_[p].name);
+            used_area += LinearExpr::Term(factories_in_area_[p][a],
+                                          layout.bounding_width * layout.bounding_height);
+        }
+        cp_model_.AddLessOrEqual(used_area, W_a * H_a);
 
         for (size_t k = 0; k < area_slots_[a].size(); ++k)
         {
@@ -428,20 +462,14 @@ void Solver::declare_area_constraints()
             cp_model_.AddEquality(slot.bx, 0).OnlyEnforceIf(slot.active.Not());
             cp_model_.AddEquality(slot.by, 0).OnlyEnforceIf(slot.active.Not());
 
-            if (!has_top_depot)
-                cp_model_.AddEquality(slot.is_rot[0], 0);
-            if (!has_right_depot)
-                cp_model_.AddEquality(slot.is_rot[90], 0);
-            if (!has_bottom_depot)
-                cp_model_.AddEquality(slot.is_rot[180], 0);
-            if (!has_left_depot)
-                cp_model_.AddEquality(slot.is_rot[270], 0);
-
             LinearExpr bw_expr;
             LinearExpr bh_expr;
+            LinearExpr attached;
             for (size_t p = 0; p < products_.size(); ++p)
             {
                 const auto &layout = product_layouts_.at(products_[p].name);
+                if (layout.depot_length > 0)
+                    attached += slot.is_prod[p];
                 int bw0 = layout.bounding_width;
                 int bh0 = layout.bounding_height;
 
@@ -449,6 +477,13 @@ void Solver::declare_area_constraints()
                 {
                     int cur_w = (r == 0 || r == 180) ? bw0 : bh0;
                     int cur_h = (r == 0 || r == 180) ? bh0 : bw0;
+                    const bool fits_depot = layout.depot_length > 0 ? bw0 <= depot_capacity.at(r)
+                                                                  : r < 180;
+                    if (!fits_depot || cur_w > W_a || cur_h > H_a)
+                    {
+                        cp_model_.AddImplication(slot.is_prod[p], slot.is_rot[r].Not());
+                        continue;
+                    }
 
                     BoolVar is_pr = cp_model_.NewBoolVar();
                     cp_model_.AddBoolAnd({slot.is_prod[p], slot.is_rot[r]}).OnlyEnforceIf(is_pr);
@@ -457,42 +492,61 @@ void Solver::declare_area_constraints()
 
                     bw_expr += LinearExpr::Term(is_pr, cur_w);
                     bh_expr += LinearExpr::Term(is_pr, cur_h);
+                    if (layout.depot_length > 0)
+                        depot_usage[r] += LinearExpr::Term(is_pr, bw0);
                 }
             }
             cp_model_.AddEquality(slot.bw, bw_expr);
             cp_model_.AddEquality(slot.bh, bh_expr);
+            const auto needs_depot = cp_model_.NewBoolVar();
+            cp_model_.AddEquality(needs_depot, attached);
 
             cp_model_.AddLessOrEqual(slot.bx + slot.bw, W_a);
             cp_model_.AddLessOrEqual(slot.by + slot.bh, H_a);
 
             if (has_top_depot)
             {
-                cp_model_.AddEquality(slot.by + slot.bh, H_a).OnlyEnforceIf(slot.is_rot[0]);
-                cp_model_.AddGreaterOrEqual(slot.bx, top_x1).OnlyEnforceIf(slot.is_rot[0]);
+                const std::vector<BoolVar> top{needs_depot, slot.is_rot[0]};
+                cp_model_.AddEquality(slot.by + slot.bh, H_a).OnlyEnforceIf(top);
+                cp_model_.AddGreaterOrEqual(slot.bx, top_x1).OnlyEnforceIf(top);
                 cp_model_.AddLessOrEqual(slot.bx + slot.bw - 1, top_x2)
-                    .OnlyEnforceIf(slot.is_rot[0]);
+                    .OnlyEnforceIf(top);
             }
+            else
+                cp_model_.AddImplication(needs_depot, slot.is_rot[0].Not());
             if (has_right_depot)
             {
-                cp_model_.AddEquality(slot.bx + slot.bw, W_a).OnlyEnforceIf(slot.is_rot[90]);
-                cp_model_.AddGreaterOrEqual(slot.by, right_y1).OnlyEnforceIf(slot.is_rot[90]);
+                const std::vector<BoolVar> right{needs_depot, slot.is_rot[90]};
+                cp_model_.AddEquality(slot.bx + slot.bw, W_a).OnlyEnforceIf(right);
+                cp_model_.AddGreaterOrEqual(slot.by, right_y1).OnlyEnforceIf(right);
                 cp_model_.AddLessOrEqual(slot.by + slot.bh - 1, right_y2)
-                    .OnlyEnforceIf(slot.is_rot[90]);
+                    .OnlyEnforceIf(right);
             }
+            else
+                cp_model_.AddImplication(needs_depot, slot.is_rot[90].Not());
             if (has_bottom_depot)
             {
-                cp_model_.AddEquality(slot.by, 0).OnlyEnforceIf(slot.is_rot[180]);
-                cp_model_.AddGreaterOrEqual(slot.bx, bot_x1).OnlyEnforceIf(slot.is_rot[180]);
+                const std::vector<BoolVar> bottom{needs_depot, slot.is_rot[180]};
+                cp_model_.AddEquality(slot.by, 0).OnlyEnforceIf(bottom);
+                cp_model_.AddGreaterOrEqual(slot.bx, bot_x1).OnlyEnforceIf(bottom);
                 cp_model_.AddLessOrEqual(slot.bx + slot.bw - 1, bot_x2)
-                    .OnlyEnforceIf(slot.is_rot[180]);
+                    .OnlyEnforceIf(bottom);
             }
+            else
+                cp_model_.AddImplication(needs_depot, slot.is_rot[180].Not());
             if (has_left_depot)
             {
-                cp_model_.AddEquality(slot.bx, 0).OnlyEnforceIf(slot.is_rot[270]);
-                cp_model_.AddGreaterOrEqual(slot.by, left_y1).OnlyEnforceIf(slot.is_rot[270]);
+                const std::vector<BoolVar> left{needs_depot, slot.is_rot[270]};
+                cp_model_.AddEquality(slot.bx, 0).OnlyEnforceIf(left);
+                cp_model_.AddGreaterOrEqual(slot.by, left_y1).OnlyEnforceIf(left);
                 cp_model_.AddLessOrEqual(slot.by + slot.bh - 1, left_y2)
-                    .OnlyEnforceIf(slot.is_rot[270]);
+                    .OnlyEnforceIf(left);
             }
+            else
+                cp_model_.AddImplication(needs_depot, slot.is_rot[270].Not());
+            // A free rectangle can always use the equivalent half-turn orientation.
+            cp_model_.AddImplication(slot.is_rot[180], needs_depot);
+            cp_model_.AddImplication(slot.is_rot[270], needs_depot);
 
             IntVar end_x = cp_model_.NewIntVar(Domain(0, W_a));
             IntVar end_y = cp_model_.NewIntVar(Domain(0, H_a));
@@ -509,6 +563,8 @@ void Solver::declare_area_constraints()
             }
         }
 
+        for (const auto &[rotation, usage] : depot_usage)
+            cp_model_.AddLessOrEqual(usage, depot_capacity.at(rotation));
         NoOverlap2DConstraint no_overlap = cp_model_.AddNoOverlap2D();
         for (size_t i = 0; i < x_intervals.size(); ++i)
         {

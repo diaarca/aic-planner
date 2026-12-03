@@ -9,11 +9,12 @@ std::string cli_usage()
 {
     return "Usage: aic_planner [--log-level error|warning|info|debug] [--validate] [--no-layouts] "
            "[--list-products] [--product name] [--blueprints-only] [--solve-seconds seconds] "
-           "[--blueprint-algorithm cp-sat|cp-sat-unstaged|row-expansion] "
-           "[--blueprint-size WIDTHxHEIGHT] "
+           "[--blueprint-algorithm cp-sat|cp-sat-grouped|row-expansion] "
+           "[--blueprint-size WIDTHxHEIGHT] [--depot-plants|--embedded-plants] "
            "[--compact-seconds seconds] "
            "[--export-enkad directory] [--seed-loop seed] "
-           "[--plant-loop plant] [--list-seed-loops] <data_folder>\n";
+           "[--plant-loop plant] [--list-seed-loops] <data_folder>\n"
+           "Blueprint defaults are --blueprint-algorithm row-expansion and --depot-plants.\n";
 }
 
 CliOptions parse_cli(int argc, const char *const argv[])
@@ -77,15 +78,15 @@ CliOptions parse_cli(int argc, const char *const argv[])
         else if (argument == "--blueprint-algorithm")
         {
             const auto algorithm = value();
-            if (algorithm == "cp-sat" || algorithm == "staged")
+            if (algorithm == "cp-sat" || algorithm == "cp-sat-unstaged" || algorithm == "unstaged")
                 options.blueprint_algorithm = BlueprintAlgorithm::CpSat;
-            else if (algorithm == "cp-sat-unstaged" || algorithm == "unstaged")
-                options.blueprint_algorithm = BlueprintAlgorithm::CpSatUnstaged;
+            else if (algorithm == "cp-sat-grouped" || algorithm == "staged")
+                options.blueprint_algorithm = BlueprintAlgorithm::CpSatGrouped;
             else if (algorithm == "row-expansion")
                 options.blueprint_algorithm = BlueprintAlgorithm::RowExpansion;
             else
                 throw std::invalid_argument("Unknown blueprint algorithm '" + algorithm +
-                                            "'; choose cp-sat, cp-sat-unstaged, or row-expansion");
+                                            "'; choose cp-sat, cp-sat-grouped, or row-expansion");
         }
         else if (argument == "--blueprint-size")
         {
@@ -120,6 +121,13 @@ CliOptions parse_cli(int argc, const char *const argv[])
             set_command(Command::Validate);
         else if (argument == "--no-layouts")
             options.no_layouts = true;
+        else if (argument == "--depot-plants" || argument == "--embedded-plants")
+        {
+            const bool depot = argument == "--depot-plants";
+            if (options.depot_plants.has_value() && *options.depot_plants != depot)
+                throw std::invalid_argument("Choose one of --depot-plants or --embedded-plants");
+            options.depot_plants = depot;
+        }
         else if (argument == "--blueprints-only")
             options.blueprints_only = true;
         else if (!argument.empty() && argument.front() != '-' && options.folder.empty())
@@ -135,6 +143,9 @@ CliOptions parse_cli(int argc, const char *const argv[])
         throw std::invalid_argument("--blueprint-size requires blueprint generation");
     if (options.blueprint_algorithm && options.command != Command::Plan)
         throw std::invalid_argument("--blueprint-algorithm requires blueprint generation");
+    if (options.depot_plants.has_value() && options.command != Command::Plan)
+        throw std::invalid_argument(
+            "--depot-plants and --embedded-plants require blueprint generation");
     if (options.target_kind != TargetKind::SaleProduct)
     {
         if (options.command != Command::Plan)

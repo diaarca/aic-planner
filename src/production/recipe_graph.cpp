@@ -84,7 +84,7 @@ std::vector<SeedLoopSpec> RecipeGraph::seed_loops() const
     return result;
 }
 
-ProductionPlan RecipeGraph::plan_target(const std::string &target) const
+ProductionPlan RecipeGraph::plan_target(const std::string &target, bool depot_plants) const
 {
     using namespace operations_research;
     using Choice = std::pair<const Facility *, const Recipe *>;
@@ -96,6 +96,15 @@ ProductionPlan RecipeGraph::plan_target(const std::string &target) const
             standalone = &loop;
             break;
         }
+    std::set<std::string> depot_flowers;
+    if (depot_plants && !standalone)
+        for (const auto &loop : loops)
+            depot_flowers.insert(loop.flower);
+    auto external = [&](const std::string &item)
+    {
+        return item != target && (is_resource(item) || depot_flowers.count(item)) &&
+               !(standalone && (standalone->flower == item || standalone->seed == item));
+    };
     std::vector<Choice> choices;
     std::set<std::string> visited, items;
     std::set<const Recipe *> included;
@@ -103,10 +112,7 @@ ProductionPlan RecipeGraph::plan_target(const std::string &target) const
     std::function<void(const std::string &)> collect = [&](const std::string &item)
     {
         items.insert(item);
-        const bool force_loop_flower =
-            standalone && (standalone->flower == item || standalone->seed == item);
-        if ((item != target && is_resource(item) && !force_loop_flower) ||
-            !visited.insert(item).second)
+        if (external(item) || !visited.insert(item).second)
             return;
         const auto found = recipes_.find(item);
         if (found == recipes_.end())
@@ -185,8 +191,7 @@ ProductionPlan RecipeGraph::plan_target(const std::string &target) const
     }
     std::map<std::string, MPVariable *> supplies;
     for (const auto &item : items)
-        if (item != target && is_resource(item) &&
-            !(standalone && (standalone->flower == item || standalone->seed == item)))
+        if (external(item))
         {
             auto *supply = solver.MakeNumVar(0, solver.infinity(), item + "_external");
             supplies[item] = supply;
@@ -243,7 +248,11 @@ ProductionPlan RecipeGraph::plan_target(const std::string &target) const
     }
     for (const auto &[item, supply] : supplies)
         if (supply->solution_value() > 1e-9)
+        {
             plan.external_rates[item] = supply->solution_value();
+            if (depot_flowers.count(item))
+                plan.depot_plants.insert(item);
+        }
 
     // Turn recognized seed feedback into independent picker/planter modules.
     // A dedicated planter returns one flower; the picker reserves one seed for it

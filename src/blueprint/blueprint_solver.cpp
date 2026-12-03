@@ -33,7 +33,7 @@ struct LayoutSignature
     std::vector<int> entity_order, stream_order;
 };
 
-LayoutSignature layout_signature(const FactoryNetwork &network, const RecipeGraph &graph,
+LayoutSignature layout_signature(const FactoryNetwork &network, const ProductionPlan &plan,
                                  int grid_width, int grid_height, bool complex,
                                  bool standalone_plant)
 {
@@ -97,7 +97,8 @@ LayoutSignature layout_signature(const FactoryNetwork &network, const RecipeGrap
                 : loop_ids.emplace(entity.seed_loop, canonical_id(id)).first->second;
         machines.push_back({entity.type, entity.base_w, entity.base_h, entity.base_rotation,
                             entity.is_unloader, entity.needs_power,
-                            graph.is_resource(entity.item_consumed), entity.loop_role, loop_id,
+                            plan.external_rates.count(entity.item_consumed) != 0, entity.loop_role,
+                            loop_id,
                             canonical_id(entity.loop_partner), canonical_id(entity.loop_harvest),
                             port_geometry(entity.inputs), port_geometry(entity.outputs)});
     }
@@ -257,11 +258,6 @@ BlueprintSolver::BlueprintSolver(const std::vector<Facility> &facilities,
         electric_pylon_ = &*pylon;
 }
 
-bool BlueprintSolver::is_mineral(const std::string &item) const
-{
-    return graph_.is_resource(item);
-}
-
 PlacedBlueprintEntity BlueprintSolver::place_entity(const FactoryEntity &entity, int x, int y,
                                                       int rotation, int instance_index)
 {
@@ -297,15 +293,19 @@ bool BlueprintSolver::solve(Product &product, BlueprintLayout &layout)
     layout = BlueprintLayout{};
     status_ = BlueprintStatus::Infeasible;
     const auto &blueprint_name = product.name;
-    const auto plan = graph_.plan_target(product.name);
+    const auto plan = graph_.plan_target(product.name, options_.depot_plants);
     layout.output_per_minute = plan.target_rate * 60;
     layout.startup_items = plan.startup_items;
     layout.startup_stock = plan.startup_stock;
     product.production_time = 1.0 / plan.target_rate;
     product.mineral_consumption.clear();
+    product.depot_plant_rates.clear();
     product.factory_facilities.clear();
     for (const auto &[item, rate] : plan.external_rates)
-        product.mineral_consumption[item] = rate / plan.target_rate;
+        if (plan.depot_plants.count(item))
+            product.depot_plant_rates[item] = rate * 60;
+        else
+            product.mineral_consumption[item] = rate / plan.target_rate;
     for (const auto &step : plan.steps)
         product.factory_facilities[step.facility->name] += step.instances;
     auto network = build_factory_network(plan, product.name, graph_.facility("protocol_stash"),
@@ -319,10 +319,6 @@ bool BlueprintSolver::solve(Product &product, BlueprintLayout &layout)
         entities[entities[module_pylons.begin()->first].loop_harvest].item_produced == product.name;
     product.factory_facilities["protocol_stash"] = 1;
     product.factory_facilities["unloader"] = network.total_unloaders;
-    for (const auto &item : plan.startup_items)
-        log(LogLevel::Info, blueprint_name, ": initialize recycling with ",
-            plan.startup_stock.at(item), " x ", item, " in the seed-picking units (once)");
-
     // Determine grid bounds from area
     int grid_w = 30;
     int grid_h = 30;
@@ -350,6 +346,11 @@ bool BlueprintSolver::solve(Product &product, BlueprintLayout &layout)
 
     auto finish = [&]
     {
+        if (options_.algorithm == BlueprintAlgorithm::RowExpansion)
+            add_plant_transit_stock(network, layout);
+        for (const auto &item : layout.startup_items)
+            log(LogLevel::Info, blueprint_name, ": initialize recycling with ",
+                layout.startup_stock.at(item), " x ", item, " in the seed-picking units (once)");
         product.factory_width = layout.bounding_width;
         product.factory_height = layout.bounding_height;
         product.factory_depot = layout.depot_length;
@@ -360,7 +361,7 @@ bool BlueprintSolver::solve(Product &product, BlueprintLayout &layout)
         return true;
     };
     auto signature =
-        layout_signature(network, graph_, grid_w, grid_h, complex_network, standalone_plant);
+        layout_signature(network, plan, grid_w, grid_h, complex_network, standalone_plant);
     if (const auto found = routed_layouts_.find(signature.key); found != routed_layouts_.end())
     {
         const auto &cached = found->second;
@@ -396,7 +397,7 @@ bool BlueprintSolver::generate_layout(const PlacementProblem &problem, const Fac
 {
     switch (options_.algorithm)
     {
-    case BlueprintAlgorithm::CpSat:
+    case BlueprintAlgorithm::CpSatGrouped:
         if (const auto stages = dependency_rows(network);
             !stages.empty() && options_.placement_seconds > 0)
         {
@@ -410,7 +411,7 @@ bool BlueprintSolver::generate_layout(const PlacementProblem &problem, const Fac
             log(LogLevel::Info, problem.name, ": retrying without dependency rows");
         }
         [[fallthrough]];
-    case BlueprintAlgorithm::CpSatUnstaged:
+    case BlueprintAlgorithm::CpSat:
         return solve_placement(problem, network, {}, layout);
     case BlueprintAlgorithm::RowExpansion:
         return solve_row_expansion(problem, network, layout);
@@ -422,6 +423,8 @@ bool BlueprintSolver::solve_placement(const PlacementProblem &problem, FactoryNe
                                       const std::map<int, std::vector<int>> &stages,
                                       BlueprintLayout &layout)
 {
+    const auto depot_input = [&](const std::string &item)
+    { return problem.plan.external_rates.count(item) != 0; };
     const auto &blueprint_name = problem.name;
     const auto &plan = problem.plan;
     const auto &module_pylons = problem.module_pylons;
@@ -570,7 +573,7 @@ bool BlueprintSolver::solve_placement(const PlacementProblem &problem, FactoryNe
                 if (standalone_plant)
                     continue;
                 const bool both_primary =
-                    is_mineral(entities[i].item_consumed) && is_mineral(entities[j].item_consumed);
+                    depot_input(entities[i].item_consumed) && depot_input(entities[j].item_consumed);
                 const int horizontal_gap = both_primary ? 0 : 2;
                 const int vertical_gap = 3;
                 const auto left = model.NewBoolVar(), right = model.NewBoolVar();
@@ -645,7 +648,7 @@ bool BlueprintSolver::solve_placement(const PlacementProblem &problem, FactoryNe
     {
         if (!ent.is_unloader && ent.type != "protocol_stash" && ent.id != root_entity_id)
         {
-            if (ent.loop_role == SeedLoopRole::None && is_mineral(ent.item_consumed))
+            if (ent.loop_role == SeedLoopRole::None && depot_input(ent.item_consumed))
             {
                 primary_consumer_ids.push_back(ent.id);
                 primary_total_w += ent.base_w;
@@ -947,7 +950,7 @@ bool BlueprintSolver::solve_placement(const PlacementProblem &problem, FactoryNe
         std::function<int(const std::string &, std::set<std::string>)> depth;
         depth = [&](const std::string &item, std::set<std::string> path) -> int
         {
-            if (is_mineral(item) || !path.insert(item).second)
+            if (depot_input(item) || !path.insert(item).second)
                 return 0;
             int value = 0;
             for (const auto &step : plan.steps)
