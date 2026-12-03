@@ -1,24 +1,25 @@
 set(PLANNER_LIB_SOURCES
-    area.cpp
-    cli.cpp
-    blueprint_compactor.cpp
-    blueprint_layout.cpp
-    blueprint_solver.cpp
-    facility.cpp
-    fuel.cpp
-    mineral.cpp
-    product.cpp
-    region.cpp
-    conveyor_router.cpp
-    dataset.cpp
-    enkad_export.cpp
-    rendering.cpp
-    recipe_graph.cpp
-    production_network.cpp
-    pipe_distribution.cpp
-    plant_module.cpp
-    power_coverage.cpp
-    solver.cpp
+    app/cli.cpp
+    blueprint/blueprint_compactor.cpp
+    blueprint/blueprint_layout.cpp
+    blueprint/blueprint_solver.cpp
+    blueprint/conveyor_router.cpp
+    blueprint/plant_module.cpp
+    blueprint/power_coverage.cpp
+    blueprint/row_expansion.cpp
+    data/area.cpp
+    data/dataset.cpp
+    data/facility.cpp
+    data/fuel.cpp
+    data/mineral.cpp
+    data/product.cpp
+    data/region.cpp
+    output/enkad_export.cpp
+    output/rendering.cpp
+    production/pipe_distribution.cpp
+    production/production_network.cpp
+    production/recipe_graph.cpp
+    regional/solver.cpp
 )
 
 # The Nix OR-Tools package exports these solver dependencies in its link interface.
@@ -34,7 +35,7 @@ find_package(ortools REQUIRED)
 add_library(aic_planner_lib STATIC ${PLANNER_LIB_SOURCES})
 
 target_include_directories(aic_planner_lib PUBLIC
-    "${PROJECT_SOURCE_DIR}/include/aic-planner"
+    "${PROJECT_SOURCE_DIR}/include"
 )
 
 target_link_libraries(aic_planner_lib PUBLIC
@@ -42,7 +43,7 @@ target_link_libraries(aic_planner_lib PUBLIC
     nlohmann_json::nlohmann_json
 )
 
-add_executable(aic_planner main.cpp)
+add_executable(aic_planner app/main.cpp)
 
 target_link_libraries(aic_planner PRIVATE aic_planner_lib)
 

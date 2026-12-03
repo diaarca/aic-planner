@@ -1,11 +1,11 @@
-#include "blueprint_compactor.hpp"
-#include "blueprint_solver.hpp"
-#include "cli.hpp"
-#include "dataset.hpp"
-#include "enkad_export.hpp"
-#include "logging.hpp"
-#include "production_network.hpp"
-#include "solver.hpp"
+#include "aic-planner/blueprint/blueprint_compactor.hpp"
+#include "aic-planner/blueprint/blueprint_solver.hpp"
+#include "aic-planner/app/cli.hpp"
+#include "aic-planner/data/dataset.hpp"
+#include "aic-planner/output/enkad_export.hpp"
+#include "aic-planner/logging.hpp"
+#include "aic-planner/production/production_network.hpp"
+#include "aic-planner/regional/solver.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -81,6 +81,22 @@ void command_line()
         },
         "requires blueprint generation");
     rejects([&] { parse({"--share-crops", "data/valley_iv"}); }, "Unknown argument");
+    check(parse({"--blueprint-algorithm", "cp-sat", "data/test"}).blueprint_algorithm ==
+              BlueprintAlgorithm::CpSat &&
+              parse({"--blueprint-algorithm", "cp-sat-grouped", "data/test"}).blueprint_algorithm ==
+                  BlueprintAlgorithm::CpSatGrouped &&
+              parse({"--blueprint-algorithm", "row-expansion", "data/test"}).blueprint_algorithm ==
+                  BlueprintAlgorithm::RowExpansion,
+          "Blueprint algorithm selection must distinguish the placement modes");
+    rejects([&] { parse({"--blueprint-algorithm", "invalid", "data/test"}); },
+            "choose cp-sat");
+    rejects([&] { parse({"--validate", "--blueprint-algorithm", "cp-sat", "data/test"}); },
+            "requires blueprint generation");
+    check(parse({"--depot-plants", "data/test"}).depot_plants == true &&
+              parse({"--embedded-plants", "data/test"}).depot_plants == false,
+          "Plant supply flags must select distinct modes");
+    rejects([&] { parse({"--depot-plants", "--embedded-plants", "data/test"}); },
+            "Choose one of --depot-plants or --embedded-plants");
     check(parse({"--blueprint-size", "62x50", "data/valley_iv"}).blueprint_size ==
               std::make_pair(62, 50),
           "Blueprint size parses separate width and height limits");
@@ -845,6 +861,70 @@ void regional_model()
     check(tile_packing.solve() && tile_packing.objective_value() == 1,
           "Anchored layouts cannot share an occupied extraction or route tile");
 }
+
+void regional_depot_plant_supply()
+{
+    Product consumer;
+    consumer.name = "product";
+    consumer.value = 1;
+    consumer.production_time = 60;
+    consumer.factory_width = consumer.factory_height = consumer.factory_depot = 4;
+    consumer.depot_plant_rates["crop"] = 50;
+    consumer.factory_facilities["consumer"] = 1;
+    Product crop;
+    crop.name = "crop";
+    crop.production_time = 2;
+    crop.factory_width = crop.factory_height = 4;
+    crop.internal_supply_only = true;
+    crop.factory_facilities["grower"] = 1;
+    std::vector<Product> products{consumer, crop};
+
+    Area attached;
+    attached.name = "attached";
+    attached.pac_width = attached.pac_height = attached.pac_depot_width = 4;
+    attached.static_depots = {{0, 4, 3, 4}};
+    Area free;
+    free.name = "free";
+    free.pac_width = 8;
+    free.pac_height = 4;
+    std::vector<Area> areas{attached, free};
+
+    BlueprintLayout factory;
+    factory.bounding_width = factory.bounding_height = factory.depot_length = 4;
+    auto loop = factory;
+    loop.depot_length = 0;
+    loop.output_per_minute = 30;
+    const std::map<std::string, BlueprintLayout> layouts{{"product", factory}, {"crop", loop}};
+    const std::vector<Mineral> minerals;
+    const std::vector<Fuel> fuels;
+    const std::map<std::string, double> powers{{"consumer", 1}, {"grower", 2}};
+    Region region;
+    region.storage = 2880;
+    region.base_power = 5;
+
+    auto solve = [&]()
+    {
+        Solver solver(products, minerals, areas, fuels, powers, region);
+        solver.set_render_layouts(false);
+        solver.set_blueprint_layouts(layouts);
+        check(solver.solve(), "Depot plant regional fixture must solve");
+        return solver.objective_value();
+    };
+    check(solve() == 1, "Two loops can supply a factory from an area without depot frontage");
+    areas[1].pac_width = 4;
+    check(solve() == 0, "One 30/min loop cannot feed a factory that needs 50/min");
+    areas[1].pac_width = 8;
+    region.base_power = 4;
+    check(solve() == 0, "Standalone loops must count toward regional power use");
+
+    products[0].depot_plant_rates["crop"] = 15;
+    areas[0].pac_width = areas[0].pac_depot_width = 8;
+    areas[0].static_depots = {{0, 4, 7, 4}};
+    areas[1].pac_width = 4;
+    region.storage = 5760;
+    check(solve() == 2, "Two factories that need 15/min each must be able to share one loop");
+}
+
 void blueprint(const Dataset &fixture)
 {
     BlueprintSolver solver(fixture.facilities, fixture.region.resources, fixture.areas);
@@ -1069,6 +1149,93 @@ void wuling(const std::filesystem::path &root)
           "An Equilibrium Array uses overlapping L and T projections on a belt tile");
 }
 
+
+
+void depot_plant_blueprints(const Dataset &data)
+{
+    BlueprintOptions options;
+    options.automatic_recipes = true;
+    options.algorithm = BlueprintAlgorithm::RowExpansion;
+    options.depot_plants = true;
+    BlueprintSolver solver(data.facilities, data.region.resources, data.areas, options);
+    Product battery;
+    battery.name = "hc_valley_battery";
+    BlueprintLayout layout;
+    check(solver.solve(battery, layout) && layout.output_per_minute == 6 &&
+              battery.depot_plant_rates == std::map<std::string, double>{{"sandleaf", 50}} &&
+              layout.startup_stock.empty() && !battery.factory_facilities.count("planting_unit"),
+          "A depot-fed HC Battery blueprint must keep its full-speed plant demand and omit growers");
+    options.allow_overpasses = false;
+    BlueprintSolver ground_solver(data.facilities, data.region.resources, data.areas, options);
+    Product canned;
+    canned.name = "canned_citrome_c";
+    check(ground_solver.solve(canned, layout) &&
+              canned.depot_plant_rates == std::map<std::string, double>{{"citrome", 15}},
+          "A depot-fed Citrome factory must route on the ground layer");
+    const auto exported = enkad_blueprint(layout, data.facilities);
+    int plant_unloaders = 0;
+    for (const auto &entity : exported.at("layers").at(0).at("entities"))
+        if (entity.at("entityId") == 7 &&
+            entity.at("entityData").at("value").at("portItems").at(0).at("itemId") == 45)
+            ++plant_unloaders;
+    check(plant_unloaders == 1, "The EnKAD factory must have a Citrome unloader");
+}
+
+void narrow_row_expansion(const Dataset &fixture)
+{
+    BlueprintOptions options;
+    options.algorithm = BlueprintAlgorithm::RowExpansion;
+    options.blueprint_size = {15, 30};
+    BlueprintSolver solver(fixture.facilities, fixture.region.resources, fixture.areas, options);
+    Product target;
+    target.name = "sc_valley_battery";
+    BlueprintLayout layout;
+    check(solver.solve(target, layout) && layout.is_conveyor_feasible &&
+              layout.bounding_width == 15 && layout.depot_length == 15 &&
+              layout.bounding_height <= 30 && layout.output_per_minute == 6,
+          "Row expansion must route a full-speed battery factory at the depot width");
+    for (const auto &entity : layout.entities)
+        if (entity.is_unloader)
+            check(entity.y + entity.height == layout.bounding_height,
+                  "Unloaders must stay on the depot edge during row expansion");
+}
+
+void row_expansion_ports_and_plants(const Dataset &data)
+{
+    auto solve = [&](const std::string &name, int width, int height)
+    {
+        BlueprintOptions options;
+        options.algorithm = BlueprintAlgorithm::RowExpansion;
+        options.automatic_recipes = true;
+        options.allow_overpasses = false;
+        options.blueprint_size = {width, height};
+        BlueprintSolver solver(data.facilities, data.region.resources, data.areas, options);
+        Product target;
+        target.name = name;
+        BlueprintLayout layout;
+        check(solver.solve(target, layout) && layout.is_conveyor_feasible &&
+                  layout.bounding_width <= width && layout.bounding_height <= height &&
+                  layout.output_per_minute == 30,
+              name + " must route at full speed inside the test bounds");
+        check_power_coverage(data, target, layout);
+        check(!enkad_blueprint(layout, data.facilities).at("layers").at(0).at("entities").empty(),
+              name + " must export with its selected ports and orientations");
+        return layout;
+    };
+
+    const auto crust = solve("origocrust", 3, 25);
+    check(crust.bounding_width == crust.depot_length && crust.bounding_width == 3,
+          "Alternate belt ports must leave pylon space within Origocrust's depot width");
+    const auto vertical = solve("sandleaf", 9, 15);
+    check(vertical.startup_stock.at("sandleaf") == 2,
+          "Rotating a plant module must retain the straight loop's startup stock");
+    const auto folded = solve("sandleaf", 11, 13);
+    check(folded.startup_stock.at("sandleaf") > vertical.startup_stock.at("sandleaf"),
+          "The folded return conveyor needs additional startup stock");
+    const auto seeds = solve("sandleaf_seed", 9, 25);
+    check(seeds.depot_length == 0, "A rotated seed loop runs independently of the depot");
+}
+
 int main(int argc, char **argv)
 {
     try
@@ -1108,8 +1275,13 @@ int main(int argc, char **argv)
         shared_layout(imported);
         powered_blueprint(imported);
         regional_model();
+        regional_depot_plant_supply();
         blueprint(fixture);
         wuling(root);
+
+        narrow_row_expansion(fixture);
+        row_expansion_ports_and_plants(imported);
+        depot_plant_blueprints(imported);
         std::cout << "Planner regression checks passed\n";
         return 0;
     }

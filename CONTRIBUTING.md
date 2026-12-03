@@ -14,7 +14,8 @@ check
 Format C++ before submitting changes:
 
 ```sh
-clang-format -i src/*.cpp src/*.hpp include/aic-planner/*.hpp tests/planner_tests.cpp
+find src include tests -type f \( -name '*.cpp' -o -name '*.hpp' \) \
+    -exec clang-format -i {} +
 ```
 
 Python importer and fixture tests can run independently:
@@ -27,14 +28,15 @@ The project targets C++17, CMake, and OR-Tools. Use `snake_case` for functions, 
 
 ## Architecture
 
-- `cli` parses commands and validates option combinations; `main` runs the selected workflow.
-- `Dataset` loads and validates offline JSON, including regional catalog selections. File parsing uses the shared `json_io` helper so diagnostics identify the source file.
-- `RecipeGraph` solves steady-state material balances, rejects unproductive cycles, and constructs autonomous seed-loop plans. The production-network builder allocates exact per-machine flows to distinct ports. `pipe_distribution` builds gas and liquid branches using the catalog logistics units.
-- `BlueprintLayout` owns physical geometry, rotation, and coordinate normalization, independently of solver headers.
-- `plant_module` validates the fixed plant geometry and preserves its internal belt paths.
-- `BlueprintSolver` places machines; the congestion router allocates belt and pipe routes and returns conflicts for placement retries.
-- `Solver` chooses regional production and packs generated candidate blueprints. Production, area packing, and power constraints are separate operations; reports use the same facility power calculation as optimization.
-- Terminal rendering is separate from optimization. Diagnostics use the logging interface and stderr.
+Sources under `src/` and headers under `include/aic-planner/` follow the same module structure.
+
+- `app/` parses commands, validates option combinations, and runs the selected workflow.
+- `data/` loads and validates offline JSON, including regional catalog selections. The JSON reader includes the source file in its diagnostics.
+- `production/` solves steady-state material balances and sizes seed loops. The production-network builder allocates per-machine flows to distinct ports and builds liquid and gas distribution chains.
+- `blueprint/` owns layout geometry, facility placement, conveyor routing, fixed plant layouts, pylon coverage, and compaction. The router returns conflicts for placement retries.
+- `regional/` chooses the production mix and packs completed blueprints under resource, power, storage, and area constraints.
+- `output/` prints terminal maps and reports and exports layouts to EnKAD. Reports use the same facility power calculation as the regional solver.
+- `tools/` contains the offline fixture and rendering scripts and the catalog importer. C++ diagnostics use the shared logging header and stderr.
 
 Add behavior-focused regressions for new mechanics. Keep source conversion tests offline with small fixtures; do not make the test suite depend on live provider availability. For geometry, verify bounds, non-overlap, port directions, and conveyor clearance rather than an exact solver-generated arrangement. Fixed templates should match their specified geometry. CLI regressions cover invalid combinations and numeric options.
 

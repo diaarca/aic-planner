@@ -4,11 +4,11 @@
 
 Generate factory blueprints and optimize regional production for the Automated Industry Complex in **Arknights: Endfield**.
 
-The C++17 planner uses OR-Tools CP-SAT to place machines, route belts and pipelines, and choose a regional production mix under resource, power, storage, and space constraints. Game data is imported separately, so planning works offline.
+The C++17 planner uses OR-Tools for material planning, facility placement, power coverage, and regional optimization. It uses a grid router for belts and pipes. Game data is imported separately, so planning works offline.
 
 ## Blueprint examples
 
-These compact examples were generated from the self-contained [`data/test`](data/test) fixture. Each map shows one factory blueprint; the regional solver then chooses how many copies to produce and where to place them. Exact placements can vary between runs.
+These compact examples were generated with CP-SAT from the self-contained [`data/test`](data/test) fixture. Each map shows one factory blueprint. The regional solver then chooses how many copies to build and where to place them. Exact placements can vary between runs.
 
 **Ferrium Part — 6×10 tiles, 30 parts/minute**
 
@@ -19,7 +19,8 @@ Ferrium Ore passes through a refining unit (`R1`), then a fitting unit (`F1`), b
 Facility backgrounds identify machine types. Conveyor lines connect the facilities; their colors and the active port arrows identify transported items.
 
 ```sh
-./build/bin/aic_planner --product ferrium_part --blueprints-only data/test
+./build/bin/aic_planner --blueprint-algorithm cp-sat \
+  --product ferrium_part --blueprints-only data/test
 ```
 
 <details>
@@ -30,7 +31,8 @@ This example combines Ferrium Part and Originium Powder production in a packagin
 <img src="docs/images/sc_valley_battery.png" alt="SC Valley Battery factory blueprint with colored refining, fitting, shredding and packaging units, plus item-colored conveyors" width="668">
 
 ```sh
-./build/bin/aic_planner --product sc_valley_battery --blueprints-only data/test
+./build/bin/aic_planner --blueprint-algorithm cp-sat \
+  --product sc_valley_battery --blueprints-only data/test
 ```
 
 </details>
@@ -90,9 +92,13 @@ Run without `--no-layouts` to show the terminal factory maps. Diagnostics go to 
 
 `--validate` checks inputs and material balances without running placement. Invalid datasets and unsupported explicitly selected recipe chains fail validation. With automatic recipes, unsupported targets are reported and counted. Ordinary planning skips unsupported targets and fails if no blueprint can be generated or the regional solve fails. Use `--blueprints-only` to require successful placement and routing for every requested target.
 
-After routing, the planner closes gaps by removing rows or columns that only carry straight belt crossings. Use `--compact-seconds` to give each routed blueprint extra time for local rerouting and alternative placements. The planner ranks valid layouts by footprint area, then by belt length, and uses the selected dimensions for regional placement.
+Valley IV defaults to row expansion and standalone crop loops that supply factories through the regional depot. You can select the placement algorithm and plant supply mode independently there. Wuling uses CP-SAT with embedded plant loops and preserves each area's fixed logistics.
 
-The planner first groups machines into rows by dependency depth from the depot. It orders each row by its downstream ports and reserves wider conveyor lanes next to rows with many machines. If this search cannot route a layout within its time budget, the planner retries without the dependency rows.
+- `--blueprint-algorithm row-expansion` packs dependency levels with minimal spacing and adds vertical room for belts and pylons before widening. It can retry unused ports and use routing conflicts to choose which gaps to expand.
+- `--blueprint-algorithm cp-sat` starts with the general CP-SAT placement search. `--blueprint-algorithm cp-sat-grouped` first searches with facilities grouped by dependency level to reduce the search space. It falls back to the general search when needed.
+- `--depot-plants` selects standalone crop supply explicitly. `--embedded-plants` puts plant loops inside the factories that consume them. To restore the former default, combine `--blueprint-algorithm cp-sat-grouped --embedded-plants`.
+
+After routing, the planner closes gaps by removing rows or columns that only carry straight belt crossings. `--compact-seconds` gives the planner extra time to improve the first feasible layout. CP-SAT prioritizes footprint area and then belt length. Row expansion prioritizes width along the depot edge, then area and belt length. The regional solver uses the selected dimensions.
 
 During a run, products with matching facility geometry and conveyor connections share a routed layout. Each product keeps its own recipes, item labels, throughput, and startup stock.
 
@@ -100,7 +106,7 @@ Use `--blueprint-size WIDTHxHEIGHT` to set a maximum search box from the start o
 
 ```sh
 ./build/bin/aic_planner --product hc_valley_battery --blueprints-only \
-  --blueprint-size 62x50 --compact-seconds 1 data/valley_iv
+  --blueprint-size 62x70 --compact-seconds 1 data/valley_iv
 ```
 
 ### View a blueprint in EnKAD
@@ -111,7 +117,7 @@ Use `--blueprint-size WIDTHxHEIGHT` to set a maximum search box from the start o
 
 Copy the contents of `exports/sandleaf.json`. Open a new plan, paste onto the factory grid, and click to place the blueprint. For factories with unloaders, place them against a depot bus in the editor. [EnKAD factory editor](https://enkad.enka.network/)
 
-Use `--product NAME --blueprints-only` for a single factory or omit the target to export one file per generated factory. The exporter includes recipes, configured unloader items, pylons, and directed belts. It uses the Valley IV catalog and searches for ground-only routes because EnKAD uses one belt layer. Some factories can exhaust that search. The command reports incomplete exports and returns a failure status while retaining successful files.
+Use `--product NAME --blueprints-only` to export one sale product and any standalone crop blueprints it requires. Omit the target to export all generated blueprints. The exporter includes recipes, configured unloader items, pylons, and directed belts. It uses the Valley IV catalog and searches for ground-only routes because EnKAD uses one belt layer. Some factories can exhaust that search. The command reports incomplete exports and returns a failure status while retaining successful files.
 
 ## Update facilities and recipes
 
@@ -143,15 +149,17 @@ Inspect every imported regional sale price without running placement:
 - `data/wuling` includes expanded Wuling City and Jingyu Valley reference layouts and regional supply budgets. See the [Wuling setup guide](docs/WULING.md) for the source data and how to adapt it to your save.
 - `region.json` stores external supplies, base power, inventory capacity, catalog location, and market region ID. `areas.json` stores building areas and depot segments. Catalog-backed markets derive targets, prices, and fuel data automatically. Self-contained test fixtures retain `products.json`, `fuels.json`, and `facilities.json`.
 
-The checked-in Valley IV dataset generates blueprints for all 14 sale products. Per-machine flow allocation checks transport capacity and physical ports. Wuling adds area-local extraction, liquid and gas pipelines, co-product treatment, and recipes that require a supplied gaseous environment.
+The default Valley IV configuration generates all 14 sale blueprints and three standalone crop blueprints. Per-machine flow allocation checks transport capacity and physical ports. Wuling adds area-local extraction, liquid and gas pipelines, co-product treatment, and recipes that require a supplied gaseous environment.
 
 Valley IV blueprints include Electric Pylons to cover facilities marked as requiring power. The planner models a facility as covered when at least one footprint tile lies inside a pylon's 12×12 supply area. Pylons auto-connect in the Core AIC Area. Connect them to the grid where manual power transmission is required.
 
-Valley IV plant production uses a fixed **15×9 module** with two planting units, one seed picker, a protocol stash, and an electric pylon. The left planter replenishes the picker while the right planter exports **30 plants/minute** at steady state. The planner lists two starter flowers per picker at this rate to stock both recipe cycles. Belts can hold additional stock during warmup. The module runs without recurring external seeds or depot frontage.
+Valley IV plant production uses a module with two planting units, one seed picker, and an electric pylon. One planter replenishes the picker while the other exports **30 plants/minute** at steady state. The standalone module includes a protocol stash and needs no depot frontage or recurring seed supply.
 
-The same machine arrangement and short internal belts are preserved inside manufacturing blueprints; harvested plants feed downstream machines directly. Crop-dependent factories add as many modules as needed to feed the final facility. A seed-only target uses the smaller picker/planter pair and exports **30 seeds/minute** at steady state.
+The CP-SAT layout uses the **15×9** straight module. Row expansion can also rotate the module to **9×15** or use a folded **11×13** variant. The straight feedback loop lists two starter flowers per picker. The folded loop budgets extra flowers to fill its longer return belt. Use `--blueprint-algorithm row-expansion --blueprint-size 11x13 --plant-loop sandleaf` to select the folded layout within those bounds.
 
-Each generated blueprint runs its final production facility at **100% utilization**. Upstream machines can run below capacity when they already supply enough material. HC Valley Battery uses two Sandleaf modules to feed a full-speed Packaging Unit producing **6 batteries/minute**. The blueprint legend shows each machine’s planned utilization at the stated output.
+A seed-only target uses a picker/planter pair and exports **30 seeds/minute** at steady state. Row expansion can rotate that pair as well.
+
+Each generated blueprint runs its final production facility at **100% utilization**. Upstream machines can run below capacity when they already supply enough material. The blueprint legend shows each machine’s planned utilization at the stated output.
 
 ```sh
 ./build/bin/aic_planner --list-seed-loops data/valley_iv
@@ -160,6 +168,16 @@ Each generated blueprint runs its final production facility at **100% utilizatio
 ./build/bin/aic_planner --product hc_valley_battery --blueprints-only data/valley_iv
 ./build/bin/aic_planner --blueprints-only --no-layouts data/valley_iv
 ```
+
+### Supply plants through the depot
+
+With depot plant supply, the regional solver places enough standalone loops to cover the full-speed demand of every installed consumer. It counts the loops' footprint and power while allowing them to occupy areas without depot frontage. The `Depot Plant Supply` report shows loop counts, demand, and capacity. This mode models a shared depot across the region.
+
+```sh
+./build/bin/aic_planner --product hc_valley_battery --no-layouts data/valley_iv
+```
+
+One HC Valley Battery factory needs 50 Sandleaf/min to produce six batteries per minute, so it requires two 30/min Sandleaf loops. `--blueprints-only` generates both blueprint types and reports the consumer's input rate. `--export-enkad` includes the crop-loop files and configures the plants on the consuming unloaders.
 
 Material-balance optimization, facility rounding, placement, and routing generate candidate factory designs. A regional `OPTIMAL` result is scoped to those candidates. Regional optimization defaults to 30 seconds and reports `FEASIBLE` when it finds a solution without proving optimality; increase it with `--solve-seconds 120`. See [the model overview](MODEL.md) and [the explanation of the original blueprint failures](docs/BLUEPRINT_FAILURES.md).
 
