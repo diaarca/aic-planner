@@ -982,17 +982,21 @@ void blueprint(const Dataset &fixture)
 void wuling(const std::filesystem::path &root)
 {
     const auto reference = Dataset::load(root / "data/wuling");
+    check(reference.item_name("item_copper_ore") == "cuprium_ore" &&
+              reference.item_name("item_copper_cmpt") == "cuprium_part" &&
+              reference.item_name("pyrrolite_part") == "pyrrolite_part",
+          "Wuling accepts upstream item IDs alongside the new planner names");
     const RecipeGraph reference_graph(reference.facilities, reference.region.resources, true,
                                       &reference.areas.front());
     const auto battery_plan = reference_graph.plan_target("sc_wuling_battery", {}, false, true);
     check(battery_plan.target_rate * 60 == 6 && battery_plan.coproduct_loader &&
-              battery_plan.coproduct_rates.at("item_copper_nugget") > 0,
+              battery_plan.coproduct_rates.at("cuprium") > 0,
           "Full-rate SC Wuling Battery planning can send its surplus Cuprium to the Depot");
-    const auto pyrrolite = reference_graph.plan_target("item_copper_enr2_cmpt", {}, false, true);
+    const auto pyrrolite = reference_graph.plan_target("pyrrolite_part", {}, false, true);
     const auto &unloader = reference_graph.facility("unloader");
     const auto &loader = reference_graph.facility("loader_1");
     auto pyrrolite_network = build_factory_network(
-        pyrrolite, "item_copper_enr2_cmpt", reference_graph.facility("protocol_stash"), unloader);
+        pyrrolite, "pyrrolite_part", reference_graph.facility("protocol_stash"), unloader);
     const int handoff_loader = static_cast<int>(pyrrolite_network.entities.size());
     check(transfer_depot_intermediate(pyrrolite_network, loader, unloader),
           "A mixed production network can use the Depot for an internal handoff");
@@ -1040,7 +1044,7 @@ void wuling(const std::filesystem::path &root)
     options.automatic_recipes = true;
     BlueprintSolver solver(data.facilities, data.region.resources, data.areas, options);
     Product copper;
-    copper.name = "item_copper_cmpt";
+    copper.name = "cuprium_part";
     copper.candidate_area = area.name;
     copper.value = 1;
     BlueprintLayout layout;
@@ -1118,7 +1122,7 @@ void wuling(const std::filesystem::path &root)
                                    facility.recipes.end());
         return selected;
     };
-    const std::string xiranite = "item_xiranite_powder";
+    const std::string xiranite = "xiranite";
     auto stable = select_final(xiranite, "xiranite_oven_xiranite_powder_2");
     RecipeGraph stable_graph(stable, data.region.resources, true, &area);
     const auto plan = stable_graph.plan_target(xiranite);

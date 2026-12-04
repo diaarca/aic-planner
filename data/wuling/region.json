@@ -6,7 +6,7 @@
   "resources": [
     {"item": "originium_ore", "limit": 540},
     {"item": "ferrium_ore", "limit": 120},
-    {"item": "item_copper_ore", "limit": 420}
+    {"item": "cuprium_ore", "limit": 470}
   ],
   "facility_limits": {"xiranite_oven_1": 16}
 }

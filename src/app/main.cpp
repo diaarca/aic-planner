@@ -26,9 +26,10 @@ int main(int argc, char *argv[])
         Dataset data = Dataset::load(options.folder);
         if (!options.target.empty() && options.target_kind == TargetKind::SaleProduct)
         {
+            const auto target_name = data.item_name(options.target);
             const auto found = std::find_if(data.products.begin(), data.products.end(),
                                             [&](const Product &product)
-                                            { return product.name == options.target; });
+                                            { return product.name == target_name; });
             if (found == data.products.end())
                 throw std::invalid_argument("Unknown sale product: " + options.target);
             data.products = {*found};

@@ -88,6 +88,11 @@ void load_catalog(const std::filesystem::path &path, Dataset &data)
     const auto catalog = read_json_file(path);
     require(catalog.at("schema_version") == 2,
             "Unsupported catalog schema; refresh the game catalog");
+    const auto &items = catalog.at("items");
+    for (const auto &item : items)
+        if (item.at("id") != item.at("name"))
+            data.item_names_by_id.emplace(item.at("id").get<std::string>(),
+                                          item.at("name").get<std::string>());
     const json *market = nullptr;
     if (!region.market_region.empty())
     {
@@ -181,17 +186,11 @@ void load_catalog(const std::filesystem::path &path, Dataset &data)
     }
     // Regional supplies may use upstream IDs or their compatibility names.
     for (auto &resource : region.resources)
-        for (const auto &item : catalog.at("items"))
-            if (item.at("id") == resource.name)
-            {
-                resource.name = item.at("name").get<std::string>();
-                break;
-            }
-    for (const auto &order : region.rebuilding_orders)
+        resource.name = data.item_name(resource.name);
+    std::map<std::string, double> rebuilding_orders;
+    for (const auto &[id, rate] : region.rebuilding_orders)
     {
-        const auto &name = order.first;
-        const double rate = order.second;
-        const auto &items = catalog.at("items");
+        const auto name = data.item_name(id);
         require(std::any_of(items.begin(), items.end(),
                             [&](const auto &item) {
                                 return item.at("name") == name &&
@@ -200,7 +199,9 @@ void load_catalog(const std::filesystem::path &path, Dataset &data)
                 "Unknown solid rebuilding order item: " + name);
         number(rate, name + " rebuilding order rate");
         require(std::floor(rate) == rate, "Rebuilding order rate must be in whole items/min");
+        require(rebuilding_orders.emplace(name, rate).second, "Duplicate rebuilding order: " + name);
     }
+    region.rebuilding_orders = std::move(rebuilding_orders);
     for (const auto &[id, record] : selected)
     {
         const auto &properties = record.at("properties");
@@ -398,6 +399,12 @@ void validate(Dataset &data)
     }
 }
 } // namespace
+
+std::string Dataset::item_name(const std::string &id_or_name) const
+{
+    const auto found = item_names_by_id.find(id_or_name);
+    return found == item_names_by_id.end() ? id_or_name : found->second;
+}
 
 Dataset Dataset::load(const std::filesystem::path &folder)
 {

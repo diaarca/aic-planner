@@ -1,24 +1,35 @@
 # Configure Wuling
 
-Wuling uses the shared AKEData catalog. The shipped dataset provides reference layouts for the expanded Wuling City Core and Jingyu Valley Sub-PAC. Adjust the geometry and supply rates to match your save.
+Wuling uses the shared AKEData catalog. The shipped dataset provides a reference layout for the expanded Wuling City Core and four Sub-PACs. Adjust the geometry and supply rates to match your save.
 
 ```sh
 ./build/bin/aic_planner --list-products data/wuling
 ./build/bin/aic_planner --validate data/wuling
-./build/bin/aic_planner --product item_copper_cmpt --blueprints-only data/wuling
-./build/bin/aic_planner --no-layouts data/wuling
+./build/bin/aic_planner --product cuprium_part --blueprints-only data/wuling
+./build/bin/aic_planner data/wuling
 ```
 
-The pinned snapshot is `1.7.2@12153128-4`. It contains 12 permanent Wuling sale targets and four activity targets. Select active offers with the same controls as Valley IV. [Catalog maintenance](DATA.md) · [AKEData manifest](https://data.akedata.wiki/manifest.json)
+The pinned snapshot is `1.7.2@12153128-4`. It contains 12 permanent Wuling sale targets and four activity targets. Use `--list-products` to see the planner names, such as `cuprium_part`, `hetonite_part`, `pyrrolite_part`, and `heavy_xiranite`. The original game IDs, such as `item_copper_cmpt`, also work with `--product`. Select active offers with the same controls as Valley IV. [Catalog maintenance](DATA.md) · [AKEData manifest](https://data.akedata.wiki/manifest.json)
 
 ## Reference scenario
 
-- The Wuling City Core uses an **80 × 80** build grid and Jingyu Valley uses **50 × 50**, based on published builds. The Depot Bus and conduit outlet coordinates are proposed placements on those grids. Install those pieces and connect the outlets before building a generated factory. Both areas enable straight pipe-over-belt crossings. [Original Wuling Core blueprint](https://www.taptap.cn/moment/783784207322188359) · [Jingyu Valley build](https://talospioneers.com/en/blueprints/01ktgh6qsdvw434smfq0ty8g8r) · [Player observation of pipe placement](https://www.reddit.com/r/ArknightsEndfield/comments/1qrlwsq/valley_iv_base_is_smaller_than_wuling_base/)
-- The regional Depot budget uses **540 Originium Ore, 120 Ferrium Ore, and 420 Cuprium Ore per minute** from a published Wuling and Yinglung build. It assumes the corresponding mining is online. Power and storage use the supplied save values. The 16-Forge cap assumes Forge Expansion V. [Builder’s resource measurements](https://www.reddit.com/r/ArknightsEndfield/comments/1v5as81/updated_w_asia_blueprints_wuling_yinglung_only/) · [Forge of the Sky research](https://endfieldtools.dev/aic-tech-tree/forge-of-the-sky)
-- Each area assumes three 60/min water pumps. Merge two pumps into its `*_water_pair` outlet and connect the third to `*_water_single`. The City Inergen outlet assumes three extractors and the Jingyu outlet assumes one. The City Xiragen outlet assumes the 100/min North Wuling line. Its Precipitation Acid outlet assumes an acid-resistant pump linked back to the city. The dataset includes the power draw of these pumps. [Wuling and Jingyu pump setup](https://endfieldhub.org/guides/endgame-blueprints-part-11) · [Jingyu Valley vents](https://endfield.wiki.gg/wiki/Jingyu_Valley) · [Builder’s acid and Xiragen links to the Core](https://www.reddit.com/r/Endfield/comments/1vxr2yb/very_late_post_but_here_is_my_legitimately_maxed/)
+The build grids assume Area Expansion II. Depot Bus and conduit outlet coordinates are proposed placements. Install the bus pieces and connect the outlets before building a generated factory. [AIC Steward expansions](https://endfield.wiki.gg/wiki/AIC_Steward) · [Old Dam Sub-PAC release](https://endfield.gryphline.com/en-us/news/0740)
+
+| Area | Grid | Factory water/min | Other supplied materials per minute |
+| --- | --- | --- | --- |
+| Wuling City Core | 80 × 80 | 180 | 60 Inergen, 100 Xiragen, 60 Precipitation Acid |
+| Jingyu Valley, Sky King Flats | 50 × 50 | 180 | 20 Inergen |
+| Marker Stone, Cardiac Remediation Station | 50 × 50 | 60 | 20 Inergen |
+| Yinglung Pass, Xiranflow Cloudseeder Station | 50 × 50 | 60 | 20 Inergen, 60 Precipitation Acid |
+| Old Dam | 65 × 65 | 60 | 20 Xiragen |
+
+- In Wuling City and Jingyu Valley, merge two 60/min water pumps into each `*_water_pair` outlet and connect a third to `*_water_single`. Marker Stone uses one pump on the river. Yinglung Pass uses separate water and acid pumps. Each 20/min gas supply assumes one extractor. The City uses the 100/min North Wuling Xiragen line, and Old Dam uses a separate vent east of the dam. Allocate that North Wuling flow across the outlets if you also connect it to Yinglung Pass. [Factory builder’s pump and vent setup](https://endfieldhub.org/guides/endgame-blueprints-part-11) · [Marker Stone river intake](https://endfieldhub.org/guides/restore-factory-after-chubby-lung-attacks) · [Old Dam pumps and vent](https://endfieldhub.org/guides/exclusion-zone-rebuilding-south-blueprint)
+- The regional Depot budget uses **540 Originium Ore, 120 Ferrium Ore, and 470 Cuprium Ore per minute**. It combines the earlier build’s 420 Cuprium Ore/min with a 50/min allowance for Old Dam’s one high-purity and three low-purity mining spots. Old Dam counts a separate pump for the four Hydro Mining Rigs. The 16-Forge cap assumes Forge Expansion V. [Builder’s ore rates](https://www.reddit.com/r/ArknightsEndfield/comments/1v5as81/updated_w_asia_blueprints_wuling_yinglung_only/) · [Old Dam mineral bed](https://endfieldhub.org/guides/exclusion-zone-rebuilding-south-blueprint#step-2-mine-cuprium-in-the-old-dam) · [Mining rates by purity](https://endfield.wiki.gg/wiki/Ore) · [Forge research](https://endfieldtools.dev/aic-tech-tree/forge-of-the-sky)
 - Stable and Acrid use **6 gas/min** each and a **13 × 13** coverage square. The catalog disperser footprint is 3 × 3, giving five tiles of extension per side. [Disperser measurements](https://endfield.wiki.gg/wiki/Gas_Dispersing_Unit) · [Acrid environment](https://endfield.wiki.gg/wiki/Stable_ENV)
 
-Other Sub-PACs, array measurements, rebuilding deliveries, and additional infrastructure still depend on the setup you want to model. Add those as described below.
+Array geometry, rebuilding deliveries, and additional infrastructure depend on your save. Configure those inputs as described below.
+
+The reference `base_power` is 200 W. The configured pumps use 140 W, leaving 60 W before factories or thermal generation. A Cuprium Part factory needs 80 W, so a Cuprium-only regional run needs additional fixed power to place one.
 
 ## Enter regional values in `data/wuling/region.json`
 
@@ -26,7 +37,7 @@ Other Sub-PACs, array measurements, rebuilding deliveries, and additional infras
 | --- | --- | --- |
 | `base_power` | Integer grid power already available before adding the generated factories. Use zero if the model should start with no available power. | Read available fixed generation from the PAC power panel. Account for fixed generation and loads exactly once. Enter fixed facility loads under the relevant area's `facilities`. |
 | `storage` | Positive per-item Depot storage capacity, in units. | Check the Depot stack or regional storage limit. The planner uses its existing 48-hour inventory horizon. |
-| `resources` | One entry per solid item that reaches the Wuling Depot independently of the generated factories. Each entry has `item` and a sustainable `limit` in units/min. | Read extraction rates or measured unloading rates. Include net recurring imports only if you can sustain the stated rate. Common inputs include `item_copper_ore`, `item_carbon_mtl`, `ferrium_ore`, and `originium_ore`. |
+| `resources` | One entry per solid item that reaches the Wuling Depot independently of the generated factories. Each entry has `item` and a sustainable `limit` in units/min. | Read extraction rates or measured unloading rates. Include net recurring imports only if you can sustain the stated rate. Common inputs include `cuprium_ore`, `item_carbon_mtl`, `ferrium_ore`, and `originium_ore`. |
 | `facility_limits` | Optional regional placement limits by facility name. Set zero for a locked facility you want the regional optimizer to exclude. | Read the current placement cap from AIC technology or the build menu. The catalog provides the base Forge of the Sky limit. Override `xiranite_oven_1` when research increases it. |
 | `settlement_levels` | Optional map of outpost ID to actual level. Level zero locks an outpost. | Read the stock redistribution terminals. The default uses each permanent outpost's highest catalog level. |
 | `enabled_facilities`, `enabled_recipes` | Optional allowlists of upstream IDs for the unlocked facilities and formulas to consider. | Use your Wuling AIC plan and the shared catalog. |
