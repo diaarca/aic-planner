@@ -115,9 +115,25 @@ std::vector<SeedLoopSpec> RecipeGraph::seed_loops() const
     return result;
 }
 
+std::set<std::string> RecipeGraph::depot_inputs_for(const std::string &target) const
+{
+    if (!area_ || area_->depot_bus.empty())
+        return {};
+    std::set<std::string> inputs;
+    if (target == "pyrrolite_part")
+        inputs.insert("hetonite");
+    else if (target == "hetonite_part" || target == "hetonite")
+        inputs = {"cuprium", "separator_core"};
+    if (!local_limits_.count("item_gas_xiranite") && (!inputs.empty() || target == "separator_core"))
+        inputs.insert("xiranite");
+    return inputs;
+}
+
 ProductionPlan RecipeGraph::plan_target(const std::string &target,
                                          const std::set<const Recipe *> &excluded_final,
-                                         bool depot_plants, bool prefer_simple_network) const
+                                         bool depot_plants, bool prefer_simple_network,
+                                         const std::set<std::string> &depot_intermediates,
+                                         int final_instances) const
 {
     using namespace operations_research;
     using Choice = std::pair<const Facility *, const Recipe *>;
@@ -135,7 +151,8 @@ ProductionPlan RecipeGraph::plan_target(const std::string &target,
             depot_flowers.insert(loop.flower);
     auto external = [&](const std::string &item)
     {
-        return item != target && (is_resource(item) || depot_flowers.count(item)) &&
+        return item != target &&
+               (is_resource(item) || depot_flowers.count(item) || depot_intermediates.count(item)) &&
                !(standalone && (standalone->flower == item || standalone->seed == item));
     };
     std::vector<Choice> choices;
@@ -167,7 +184,8 @@ ProductionPlan RecipeGraph::plan_target(const std::string &target,
         items.insert(item);
         const bool force_loop_flower =
             standalone && (standalone->flower == item || standalone->seed == item);
-        if ((item != target && (resources_.count(item) || depot_flowers.count(item)) &&
+        if ((item != target && (resources_.count(item) || depot_flowers.count(item) ||
+                                depot_intermediates.count(item)) &&
              !force_loop_flower) || !visited.insert(item).second)
             return;
         const auto found = recipes_.find(item);
@@ -184,6 +202,10 @@ ProductionPlan RecipeGraph::plan_target(const std::string &target,
         {
             if (standalone && ((item == standalone->seed && recipe != standalone->picker) ||
                                (item == standalone->flower && recipe != standalone->planter)))
+                continue;
+            // A Depot-supplied stage must start without activating a machine with its own output.
+            if (!depot_intermediates.empty() && machine->activation &&
+                machine->activation->item == item && !local_limits_.count(item))
                 continue;
             std::string problem;
             for (const auto &reason : recipe->unsupported_reasons)
@@ -272,6 +294,16 @@ ProductionPlan RecipeGraph::plan_target(const std::string &target,
                      {
                          if (std::abs(nominal_output(a) - nominal_output(b)) > 1e-9)
                              return nominal_output(a) > nominal_output(b);
+                         if (!depot_intermediates.empty())
+                         {
+                             const auto material_count = [&](size_t index)
+                             {
+                                 const auto &recipe = *choices[index].second;
+                                 return recipe.ingredients.size() + recipe.products.size();
+                             };
+                             if (material_count(a) != material_count(b))
+                                 return material_count(a) < material_count(b);
+                         }
                          if (area_)
                              return (choices[a].first->activation.has_value() +
                                      !!climate_for(*choices[a].second)) <
@@ -415,8 +447,8 @@ ProductionPlan RecipeGraph::plan_target(const std::string &target,
                 rates[index]->SetBounds(0, 0);
         for (const auto index : final_recipes)
         {
-            const double cycles = 1.0 / cycle_time(*choices[index].second);
-            const double output = nominal_output(index);
+            const double cycles = final_instances / cycle_time(*choices[index].second);
+            const double output = nominal_output(index) * final_instances;
             rates[index]->SetBounds(cycles, cycles);
             balances.at(target)->SetBounds(output, output);
             const auto result = solver.Solve();
@@ -482,6 +514,8 @@ ProductionPlan RecipeGraph::plan_target(const std::string &target,
             plan.external_rates[item] = supply->solution_value();
             if (depot_flowers.count(item))
                 plan.depot_plants.insert(item);
+            if (depot_intermediates.count(item) && !resources_.count(item))
+                plan.depot_intermediates.insert(item);
         }
     for (const auto &[item, sink] : disposal)
         if (sink.second->solution_value() > 1e-9)

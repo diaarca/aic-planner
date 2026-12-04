@@ -906,7 +906,7 @@ void regional_depot_plant_supply()
     loop.depot_length = 0;
     loop.output_per_minute = 30;
     const std::map<std::string, BlueprintLayout> layouts{{"product", factory}, {"crop", loop}};
-    const std::vector<Mineral> minerals;
+    std::vector<Mineral> minerals{{"ore", 30}};
     const std::vector<Fuel> fuels;
     const std::map<std::string, double> powers{{"consumer", 1}, {"grower", 2}};
     Region region;
@@ -934,6 +934,13 @@ void regional_depot_plant_supply()
     areas[1].pac_width = 4;
     region.storage = 5760;
     check(solve() == 2, "Two factories that need 15/min each must be able to share one loop");
+
+    products[0].depot_plant_rates.clear();
+    products[0].depot_intermediate_rates["crop"] = 30;
+    products[1].mineral_consumption["ore"] = 1;
+    check(solve() == 1, "A Depot intermediate supplier feeds an installed consumer");
+    minerals.front().limit = 29;
+    check(solve() == 0, "Depot intermediate production consumes ore even without sales");
 }
 
 void blueprint(const Dataset &fixture)
@@ -986,8 +993,34 @@ void wuling(const std::filesystem::path &root)
               reference.item_name("item_copper_cmpt") == "cuprium_part" &&
               reference.item_name("pyrrolite_part") == "pyrrolite_part",
           "Wuling accepts upstream item IDs alongside the new planner names");
+    const auto yinglung = std::find_if(reference.areas.begin(), reference.areas.end(),
+                                       [](const Area &area) { return area.name == "yinglung_pass"; });
+    check(yinglung != reference.areas.end(), "Yinglung Pass is part of the reference dataset");
+    double yinglung_xiragen = 0;
+    for (const auto &area : reference.areas)
+        for (const auto &source : area.sources)
+        {
+            if (source.item == "item_liquid_acid")
+                check(area.name == "yinglung_pass" || area.name == "marker_stone",
+                      "Only Yinglung Pass and Marker Stone receive external acid");
+            if (source.item == "item_gas_xiranite" && area.name == "yinglung_pass")
+                yinglung_xiragen += source.limit;
+        }
+    check(yinglung_xiragen == 150, "Both external Xiragen lines feed Yinglung Pass");
+    const RecipeGraph yinglung_graph(reference.facilities, reference.region.resources, true,
+                                     &*yinglung);
+    const auto pyrrolite_assembly = yinglung_graph.plan_target(
+        "pyrrolite_part", {}, false, false, yinglung_graph.depot_inputs_for("pyrrolite_part"));
+    check(pyrrolite_assembly.target_rate * 60 == 6 &&
+              pyrrolite_assembly.depot_intermediates.count("hetonite"),
+          "Yinglung's imported gas and local acid support full-speed Pyrrolite assembly");
+
+    auto wide_supply = reference.areas.front();
+    for (const auto &source : yinglung->sources)
+        if (source.item == "item_liquid_acid" || source.conduit_connection == "north_wuling_xiragen")
+            wide_supply.sources.push_back(source);
     const RecipeGraph reference_graph(reference.facilities, reference.region.resources, true,
-                                      &reference.areas.front());
+                                      &wide_supply);
     const auto battery_plan = reference_graph.plan_target("sc_wuling_battery", {}, false, true);
     check(battery_plan.target_rate * 60 == 6 && battery_plan.coproduct_loader &&
               battery_plan.coproduct_rates.at("cuprium") > 0,
@@ -995,6 +1028,23 @@ void wuling(const std::filesystem::path &root)
     const auto pyrrolite = reference_graph.plan_target("pyrrolite_part", {}, false, true);
     const auto &unloader = reference_graph.facility("unloader");
     const auto &loader = reference_graph.facility("loader_1");
+    const auto assembly = reference_graph.plan_target("hetonite_part", {}, false, false,
+                                                      {"cuprium", "separator_core"});
+    check(assembly.target_rate * 60 == 6 && assembly.depot_intermediates.size() == 2 &&
+              !assembly.external_rates.count("cuprium_ore"),
+          "Hetonite assembly can receive both intermediates instead of refining ore");
+    const auto intermediate = reference_graph.plan_target("hetonite", {}, false, false,
+                                                          {"cuprium", "separator_core"});
+    check(intermediate.target_rate * 60 == 30 &&
+              intermediate.final_recipe->id == "liquid_transmuter_2_solid_copper_enr_1",
+          "Equal output Depot recipes prefer the direct gas conversion");
+    const auto refinery_plan = reference_graph.plan_target("cuprium", {}, false, false, {}, 2);
+    const auto refinery_network = build_factory_network(refinery_plan, "cuprium", loader, unloader);
+    check(refinery_plan.target_rate * 60 == 60 &&
+              std::count_if(refinery_network.entities.begin(), refinery_network.entities.end(),
+                            [&](const FactoryEntity &entity) { return entity.type == loader.name; }) ==
+                  2,
+          "Two full-speed refineries send their output through separate Depot Loaders");
     auto pyrrolite_network = build_factory_network(
         pyrrolite, "pyrrolite_part", reference_graph.facility("protocol_stash"), unloader);
     const int handoff_loader = static_cast<int>(pyrrolite_network.entities.size());
@@ -1017,6 +1067,17 @@ void wuling(const std::filesystem::path &root)
         entity.ports.push_back({x, y, input, dx, dy, type, {}});
         return entity;
     };
+    BlueprintLayout adjacent;
+    adjacent.entities = {terminal(0, 0, false, TransportMedium::Pipe, 1, 0),
+                         terminal(1, 0, true, TransportMedium::Pipe, -1, 0)};
+    std::vector<StreamLink> adjacent_links{{0, 0, 1, 0, "gas", 0.1, {}, MaterialPhase::Gas}};
+    check(!route_conveyors(adjacent, adjacent_links, 2, 1).feasible,
+          "Adjacent machines normally need a pipe tile");
+    adjacent.entities.front().type = "log_pipe_conditioner";
+    check(route_conveyors(adjacent, adjacent_links, 2, 1).feasible &&
+              adjacent.conveyor_cells.empty() && adjacent.conveyor_paths.front().size() == 2,
+          "A pipe control port docks directly to a facing pipe port");
+
     crossing.entities = {terminal(0, 3, false, TransportMedium::Solid, 1, 0),
                          terminal(6, 3, true, TransportMedium::Solid, -1, 0),
                          terminal(3, 0, false, TransportMedium::Pipe, 0, 1),

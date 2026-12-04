@@ -200,22 +200,31 @@ FactoryNetwork build_factory_network(const ProductionPlan &plan, const std::stri
         for (int i = 0; i < count; ++i)
             add_factory_consumer(network, counts, loader, item, rate / count, MaterialPhase::Solid);
     }
-    FactoryEntity sink;
-    sink.id = entities.size();
-    sink.name = sink.type = stash.name;
-    sink.base_w = stash.width;
-    sink.base_h = stash.height;
-    sink.needs_power = stash.needs_power;
-    sink.inputs = solid_ports(stash.inputs);
-    sink.input_rates[target] = plan.target_rate;
+    const size_t manufacturing_count = entities.size();
     if (phase(target) != MaterialPhase::Solid)
         throw std::invalid_argument("A pipe output requires an explicit permanent destination");
-    if (plan.area)
-        bind_ports(RecipeIngredient{target, plan.target_rate, phase(target), {}}, sink.inputs,
-                   sink.input_ports);
-    network.stash_entity_id = sink.id;
-    entities.push_back(sink);
-    const size_t manufacturing_count = entities.size() - 1;
+    const auto solid_inputs = solid_ports(stash.inputs);
+    if (solid_inputs.empty())
+        throw std::invalid_argument("Output facility has no solid input for " + target);
+    const double capacity = solid_inputs.size() * transport_capacity(MaterialPhase::Solid);
+    const int sinks = stash.name == "loader_1" ? std::ceil(plan.target_rate / capacity - 1e-8) : 1;
+    network.stash_entity_id = entities.size();
+    for (int i = 0; i < sinks; ++i)
+    {
+        FactoryEntity sink;
+        sink.id = entities.size();
+        sink.type = stash.name;
+        sink.name = sinks == 1 ? stash.name : stash.name + "_" + std::to_string(i + 1);
+        sink.base_w = stash.width;
+        sink.base_h = stash.height;
+        sink.needs_power = stash.needs_power;
+        sink.inputs = solid_inputs;
+        sink.input_rates[target] = plan.target_rate / sinks;
+        if (plan.area)
+            bind_ports(RecipeIngredient{target, plan.target_rate / sinks, phase(target), {}},
+                       sink.inputs, sink.input_ports);
+        entities.push_back(std::move(sink));
+    }
     auto external_remaining = plan.external_rates;
     for (size_t destination = 0; destination < manufacturing_count; ++destination)
     {

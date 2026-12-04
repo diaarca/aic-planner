@@ -52,6 +52,7 @@ struct ProductionPlan
     bool compact_pipe_distribution = false;
 
     std::set<std::string> depot_plants;
+    std::set<std::string> depot_intermediates;
     std::vector<std::string> startup_items;
     std::map<std::string, int> startup_stock;
 
@@ -69,11 +70,14 @@ class RecipeGraph
     const Recipe *find_recipe(const std::string &item, const Facility *&facility) const;
     const Facility &facility(const std::string &name) const;
     bool is_resource(const std::string &item) const;
+    std::set<std::string> depot_inputs_for(const std::string &target) const;
     std::vector<SeedLoopSpec> seed_loops() const;
     ProductionPlan plan_target(const std::string &target,
                                const std::set<const Recipe *> &excluded_final = {},
                                bool depot_plants = false,
-                               bool prefer_simple_network = false) const;
+                               bool prefer_simple_network = false,
+                               const std::set<std::string> &depot_intermediates = {},
+                               int final_instances = 1) const;
     void validate_target(const std::string &item) const;
 
   private:

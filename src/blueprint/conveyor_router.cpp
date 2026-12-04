@@ -77,6 +77,13 @@ void normalize_port_order(const BlueprintLayout &layout, std::vector<StreamLink>
 }
 } // namespace
 
+bool allows_adjacent_pipe_connection(MaterialPhase phase, const std::string &source_type,
+                                     const std::string &destination_type)
+{
+    return phase != MaterialPhase::Solid &&
+           (source_type == "log_pipe_conditioner" || destination_type == "log_pipe_conditioner");
+}
+
 RoutingResult route_conveyors(BlueprintLayout &layout, std::vector<StreamLink> &streams, int grid_w,
                               int grid_h, std::chrono::steady_clock::time_point deadline,
                               bool allow_overpasses, bool allow_pipe_over_belt,
@@ -149,6 +156,7 @@ RoutingResult route_conveyors(BlueprintLayout &layout, std::vector<StreamLink> &
         int dir_from_src_port;
         int dir_to_dst_port;
         bool valid;
+        bool adjacent;
     };
 
     std::vector<StreamEndpoints> stream_endpoints(streams.size());
@@ -234,10 +242,17 @@ RoutingResult route_conveyors(BlueprintLayout &layout, std::vector<StreamLink> &
         int d_from_src = get_dir_from_delta(src_port.fx, src_port.fy);
         int d_to_dst = get_dir_from_delta(-dst_port.fx, -dst_port.fy);
 
+        const bool adjacent = s.fixed_path.empty() &&
+            allows_adjacent_pipe_connection(s.phase, pe_src.type, pe_dst.type) &&
+            src_ax == dst_port.x && src_ay == dst_port.y &&
+            dst_ax == src_port.x && dst_ay == src_port.y;
         stream_endpoints[s_idx] = {
-            src_port, dst_port, {src_ax, src_ay}, {dst_ax, dst_ay}, d_from_src, d_to_dst, true};
-        all_port_access_cells.insert({src_ax, src_ay});
-        all_port_access_cells.insert({dst_ax, dst_ay});
+            src_port, dst_port, {src_ax, src_ay}, {dst_ax, dst_ay}, d_from_src, d_to_dst, true, adjacent};
+        if (!adjacent)
+        {
+            all_port_access_cells.insert({src_ax, src_ay});
+            all_port_access_cells.insert({dst_ax, dst_ay});
+        }
     }
 
     struct PathNode
@@ -345,8 +360,10 @@ RoutingResult route_conveyors(BlueprintLayout &layout, std::vector<StreamLink> &
     for (size_t index = 0; index < stream_endpoints.size(); ++index)
     {
         const auto &endpoint = stream_endpoints[index];
-        if (!endpoint.valid || blocked(endpoint.start_pt.first, endpoint.start_pt.second, index) ||
-            blocked(endpoint.target_pt.first, endpoint.target_pt.second, index))
+        if (!endpoint.valid ||
+            (!endpoint.adjacent &&
+             (blocked(endpoint.start_pt.first, endpoint.start_pt.second, index) ||
+              blocked(endpoint.target_pt.first, endpoint.target_pt.second, index))))
             blocked_streams.push_back(index);
     }
     if (!blocked_streams.empty())
@@ -368,6 +385,8 @@ RoutingResult route_conveyors(BlueprintLayout &layout, std::vector<StreamLink> &
         const auto &ep = stream_endpoints[s_idx];
         if (!ep.valid)
             return false;
+        if (ep.adjacent)
+            return true;
 
         std::pair<int, int> start_pt = ep.start_pt;
         std::pair<int, int> target_pt = ep.target_pt;
@@ -665,7 +684,6 @@ RoutingResult route_conveyors(BlueprintLayout &layout, std::vector<StreamLink> &
 
     // Initial routing pass with soft congestion (p_0 = 1.0)
     double p_k = 1.0;
-    bool all_initial_routed = true;
     std::vector<int> order(streams.size());
     std::iota(order.begin(), order.end(), 0);
     if (!priority_streams.empty())
@@ -681,15 +699,15 @@ RoutingResult route_conveyors(BlueprintLayout &layout, std::vector<StreamLink> &
     {
         if (expired())
             return {};
-        if (!route_stream(s_idx, p_k))
-        {
-            all_initial_routed = false;
-        }
+        route_stream(s_idx, p_k);
     }
 
     bool pf_feasible = false;
     std::vector<int> conflicted_stream_indices;
     std::set<std::pair<int, int>> final_conflicted_cells;
+    std::vector<std::vector<PathNode>> best_paths;
+    std::vector<int> best_conflicts;
+    std::set<std::pair<int, int>> best_conflicted_cells;
 
     const int max_pf_iters = allow_overpasses && !dense_mixed_routes ? 12 : 24;
     for (int iter = 0; iter <= max_pf_iters; ++iter)
@@ -715,10 +733,10 @@ RoutingResult route_conveyors(BlueprintLayout &layout, std::vector<StreamLink> &
         }
 
         for (size_t index = 0; index < stream_paths.size(); ++index)
-            if (stream_paths[index].empty())
+            if (stream_paths[index].empty() && !stream_endpoints[index].adjacent)
                 cur_conflicted_streams.push_back(static_cast<int>(index));
 
-        if (conflicted_cells.empty() && all_initial_routed)
+        if (cur_conflicted_streams.empty())
         {
             pf_feasible = true;
             break;
@@ -731,6 +749,15 @@ RoutingResult route_conveyors(BlueprintLayout &layout, std::vector<StreamLink> &
 
         conflicted_stream_indices = cur_conflicted_streams;
         final_conflicted_cells = conflicted_cells;
+        if (allow_pipe_over_belt && cur_conflicted_streams.size() <= 12 &&
+            (best_paths.empty() ||
+             std::make_pair(cur_conflicted_streams.size(), conflicted_cells.size()) <
+                 std::make_pair(best_conflicts.size(), best_conflicted_cells.size())))
+        {
+            best_paths = stream_paths;
+            best_conflicts = cur_conflicted_streams;
+            best_conflicted_cells = conflicted_cells;
+        }
         if (iter == max_pf_iters)
             break;
 
@@ -775,7 +802,6 @@ RoutingResult route_conveyors(BlueprintLayout &layout, std::vector<StreamLink> &
                 remove_path_from_occ(s_idx);
 
         // Immediately reroute each conflicted stream one by one
-        bool reroute_all = true;
         for (int s_idx : cur_conflicted_streams)
         {
             if (expired())
@@ -784,19 +810,20 @@ RoutingResult route_conveyors(BlueprintLayout &layout, std::vector<StreamLink> &
             if (dense_mixed_routes)
                 remove_path_from_occ(s_idx);
             if (!route_stream(s_idx, p_k))
-            {
                 stream_paths[s_idx].clear();
-                reroute_all = false;
-            }
         }
-        all_initial_routed =
-            reroute_all && std::all_of(stream_paths.begin(), stream_paths.end(),
-                                       [](const auto &path) { return !path.empty(); });
     }
 
-    if (!pf_feasible && allow_pipe_over_belt && !conflicted_stream_indices.empty() &&
-        conflicted_stream_indices.size() <= 12 && !expired())
+    if (!pf_feasible && !best_paths.empty() && !expired())
     {
+        for (size_t i = 0; i < stream_paths.size(); ++i)
+            remove_path_from_occ(i);
+        stream_paths = std::move(best_paths);
+        for (size_t i = 0; i < stream_paths.size(); ++i)
+            add_path_to_occ(i);
+        conflicted_stream_indices = std::move(best_conflicts);
+        final_conflicted_cells = std::move(best_conflicted_cells);
+
         // Keep the clean routes fixed and try different orders for the small residue.
         auto repair_order = conflicted_stream_indices;
         if (repair_order.size() <= 4)
@@ -836,15 +863,18 @@ RoutingResult route_conveyors(BlueprintLayout &layout, std::vector<StreamLink> &
                 stream_paths[index].clear();
             }
         };
+        const auto clear_path = [&](int index)
+        {
+            return std::none_of(stream_paths[index].begin(), stream_paths[index].end(),
+                                [&](const auto &node) { return is_conflicted(node.x, node.y); });
+        };
         constexpr double repair_penalty = 2000.0;
         for (size_t attempt = 0; attempt < std::min<size_t>(6, repair_order.size()) && !expired(); ++attempt)
         {
             clear();
             pf_feasible = std::all_of(repair_order.begin(), repair_order.end(), [&](int index)
             {
-                return route_stream(index, repair_penalty) &&
-                       std::none_of(stream_paths[index].begin(), stream_paths[index].end(),
-                                    [&](const auto &node) { return is_conflicted(node.x, node.y); });
+                return route_stream(index, repair_penalty) && clear_path(index);
             });
             if (pf_feasible)
             {
@@ -853,6 +883,57 @@ RoutingResult route_conveyors(BlueprintLayout &layout, std::vector<StreamLink> &
                 break;
             }
             std::rotate(repair_order.begin(), repair_order.begin() + 1, repair_order.end());
+        }
+        if (!pf_feasible && conflicted_stream_indices.size() <= 6 && !expired())
+        {
+            // Generate routes independently, then search for a compatible combination.
+            clear();
+            const auto until = std::min(deadline, std::chrono::steady_clock::now() +
+                                                     std::chrono::milliseconds(400));
+            const auto history = cell_history_penalty;
+            std::vector<std::vector<std::vector<PathNode>>> alternatives(streams.size());
+            for (const int index : repair_order)
+            {
+                for (int attempt = 0; attempt < 6 && std::chrono::steady_clock::now() < until;
+                     ++attempt)
+                {
+                    if (!route_stream(index, repair_penalty))
+                        break;
+                    auto &path = stream_paths[index];
+                    if (clear_path(index))
+                        alternatives[index].push_back(path);
+                    for (size_t i = 1; i + 1 < path.size(); ++i)
+                        cell_history_penalty[path[i].x][path[i].y] += 50;
+                    remove_path_from_occ(index);
+                    path.clear();
+                }
+                cell_history_penalty = history;
+            }
+            std::stable_sort(repair_order.begin(), repair_order.end(), [&](int a, int b)
+                             { return alternatives[a].size() < alternatives[b].size(); });
+            const auto select = [&](const auto &search, size_t position) -> bool
+            {
+                if (position == repair_order.size())
+                    return true;
+                if (std::chrono::steady_clock::now() >= until)
+                    return false;
+                const int index = repair_order[position];
+                for (const auto &path : alternatives[index])
+                {
+                    stream_paths[index] = path;
+                    add_path_to_occ(index);
+                    if (clear_path(index) && search(search, position + 1))
+                        return true;
+                    remove_path_from_occ(index);
+                    stream_paths[index].clear();
+                }
+                return false;
+            };
+            if ((pf_feasible = select(select, 0)))
+            {
+                conflicted_stream_indices.clear();
+                final_conflicted_cells.clear();
+            }
         }
         if (!pf_feasible)
         {

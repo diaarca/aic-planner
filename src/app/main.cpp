@@ -94,6 +94,48 @@ int main(int argc, char *argv[])
         }
         if (options.command == Command::Validate)
         {
+            const auto validate_plan = [&](const auto &validate, const Product &product,
+                                           const Area *area, std::set<std::string> active) -> void
+            {
+                if (!active.insert(product.name).second)
+                    throw std::invalid_argument("Cyclic Depot dependency for " + product.name);
+                const RecipeGraph candidate(data.facilities, data.region.resources,
+                                            data.automatic_recipes, area);
+                const auto inputs = product.rebuilding ? std::set<std::string>{}
+                                                       : candidate.depot_inputs_for(product.name);
+                try
+                {
+                    candidate.validate_target(product.name);
+                    return;
+                }
+                catch (const std::invalid_argument &)
+                {
+                    if (inputs.empty())
+                        throw;
+                }
+                const auto plan = candidate.plan_target(product.name, {}, false, false, inputs);
+                for (const auto &item : plan.depot_intermediates)
+                {
+                    Product supplier;
+                    supplier.name = item;
+                    bool found = false;
+                    for (const auto *supplier_area : area_contexts)
+                    {
+                        try
+                        {
+                            validate(validate, supplier, supplier_area, active);
+                            found = true;
+                            break;
+                        }
+                        catch (const std::invalid_argument &)
+                        {
+                            continue;
+                        }
+                    }
+                    if (!found)
+                        throw std::invalid_argument("No balanced Depot supplier for '" + item + "'");
+                }
+            };
             size_t supported = 0;
             for (const auto &product : data.products)
             {
@@ -104,9 +146,7 @@ int main(int argc, char *argv[])
                         continue;
                     try
                     {
-                        RecipeGraph candidate(data.facilities, data.region.resources,
-                                              data.automatic_recipes, area);
-                        candidate.validate_target(product.name);
+                        validate_plan(validate_plan, product, area, {});
                         feasible = true;
                         break;
                     }
@@ -194,6 +234,9 @@ int main(int argc, char *argv[])
                     for (const auto &[plant, rate] : product.depot_plant_rates)
                         log(LogLevel::Info, product.name, ": unload ", rate, " x ", plant,
                             " per minute from the depot per factory");
+                    for (const auto &[item, rate] : product.depot_intermediate_rates)
+                        log(LogLevel::Info, product.layout_key(), ": unload ", rate, " x ", item,
+                            " per minute from the depot per factory");
                 }
                 else if (new_target)
                     log(LogLevel::Info, "Blueprint progress: ", generated.size(), "/",
@@ -226,27 +269,40 @@ int main(int argc, char *argv[])
             if (!generated.count(target.layout_key()))
                 generate(target, true);
 
-        std::set<std::string> crops;
-        for (const auto &product : producible_products)
-            for (const auto &[crop, rate] : product.depot_plant_rates)
-                if (!generated.count(crop))
-                    crops.insert(crop);
-        for (const auto &crop : crops)
+        std::set<std::string> attempted_suppliers;
+        for (size_t i = 0; i < producible_products.size(); ++i)
         {
-            Product supplier;
-            const auto sale_target = std::find_if(data.products.begin(), data.products.end(),
-                                                 [&](const Product &item) { return item.name == crop; });
-            if (sale_target == data.products.end())
-            {
-                ++requested_blueprints;
-                supplier.name = crop;
-                supplier.internal_supply_only = true;
-            }
-            else
-                supplier = *sale_target;
-            generate(supplier, false);
-            if (!generated.count(supplier.layout_key()))
-                throw std::runtime_error("Could not generate the required depot plant loop for " + crop);
+            std::map<std::string, bool> required;
+            const auto &product = producible_products[i];
+            for (const auto &[plant, rate] : product.depot_plant_rates)
+                required[plant] = true;
+            for (const auto &[item, rate] : product.depot_intermediate_rates)
+                required.try_emplace(item, false);
+            for (const auto &[item, plant_loop] : required)
+                if (!generated.count(item) && attempted_suppliers.insert(item).second)
+                {
+                    Product supplier;
+                    const auto sale_target = std::find_if(
+                        data.products.begin(), data.products.end(),
+                        [&item_name = item](const Product &product)
+                        { return !product.rebuilding && product.name == item_name; });
+                    if (sale_target == data.products.end())
+                    {
+                        ++requested_blueprints;
+                        supplier.name = item;
+                        supplier.internal_supply_only = true;
+                    }
+                    else
+                        supplier = *sale_target;
+                    generate(supplier, false);
+                    if (!generated.count(supplier.layout_key()))
+                    {
+                        if (plant_loop)
+                            throw std::runtime_error(
+                                "Could not generate the required depot plant loop for " + item);
+                        log(LogLevel::Warning, "Could not generate a Depot supplier for ", item);
+                    }
+                }
         }
 
         log(LogLevel::Info, "Blueprints generated: ", generated.size(), "/", requested_blueprints);

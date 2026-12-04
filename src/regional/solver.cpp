@@ -267,6 +267,29 @@ void Solver::declare_production_constraints()
     for (const auto &[item, rate] : region_.rebuilding_orders)
         cp_model_.AddEquality(rebuilding_by_item[item], static_cast<int64_t>(rate));
 
+    constexpr int64_t rate_scale = 1'000'000;
+    std::map<std::string, LinearExpr> depot_demand, depot_output;
+    for (size_t p = 0; p < products_.size(); ++p)
+        for (const auto &[item, rate] : products_[p].depot_intermediate_rates)
+            depot_demand[item] += LinearExpr::Sum(factories_in_area_[p]) *
+                                  static_cast<int64_t>(std::ceil(rate * rate_scale - 1e-7));
+
+    gross_output_.assign(qty_produced_.begin(), qty_produced_.end());
+    for (size_t p = 0; p < products_.size(); ++p)
+    {
+        const auto &product = products_[p];
+        if (product.rebuilding || !depot_demand.count(product.name))
+            continue;
+        const double output_rate = product_layouts_.at(product.layout_key()).output_per_minute;
+        const int64_t capacity = std::llround(output_rate);
+        if (capacity <= 0 || std::abs(output_rate - capacity) > 1e-8)
+            throw std::invalid_argument("Depot intermediate needs a whole-unit output rate: " +
+                                        product.name);
+        gross_output_[p] = LinearExpr::Sum(factories_in_area_[p]) * capacity;
+        cp_model_.AddLessOrEqual(qty_produced_[p], gross_output_[p]);
+        depot_output[product.name] += gross_output_[p];
+    }
+
     // Objective: Maximize total net value (sold products)
     LinearExpr objective;
 
@@ -324,25 +347,34 @@ void Solver::declare_production_constraints()
         }
     }
 
-    constexpr int64_t coproduct_scale = 1'000'000;
     std::map<std::string, LinearExpr> coproducts;
     for (size_t p = 0; p < products_.size(); ++p)
         for (const auto &[item, rate] : products_[p].coproduct_per_unit)
-            coproducts[item] += LinearExpr::Term(
-                qty_produced_[p], static_cast<int64_t>(std::ceil(rate * coproduct_scale - 1e-7)));
+            coproducts[item] += gross_output_[p] *
+                                static_cast<int64_t>(std::ceil(rate * rate_scale - 1e-7));
+    for (const auto &[item, demand] : depot_demand)
+    {
+        const auto remaining = depot_output[item] * rate_scale + coproducts[item] - demand;
+        cp_model_.AddGreaterOrEqual(remaining, production_by_item[item] * rate_scale);
+        const auto storage_rate = static_cast<int64_t>(
+            region_.storage / (inventory_horizon_hours * 60.0) * rate_scale);
+        cp_model_.AddLessOrEqual(remaining, storage_rate);
+    }
     for (auto &[item, stored] : coproducts)
     {
+        if (depot_demand.count(item))
+            continue;
         if (const auto produced = production_by_item.find(item); produced != production_by_item.end())
-            stored += produced->second * coproduct_scale;
+            stored += produced->second * rate_scale;
         int64_t divisor = 1;
         if (const auto fuel = fuel_map.find(item); fuel != fuel_map.end())
         {
             divisor = static_cast<int64_t>(fuels_[fuel->second].duration);
             stored = stored * divisor - LinearExpr::Term(num_batteries_active_[fuel->second],
-                                                         60 * coproduct_scale);
+                                                         60 * rate_scale);
         }
         const auto capacity = static_cast<int64_t>(
-            region_.storage / (inventory_horizon_hours * 60.0) * coproduct_scale * divisor);
+            region_.storage / (inventory_horizon_hours * 60.0) * rate_scale * divisor);
         cp_model_.AddLessOrEqual(stored, capacity);
     }
 
@@ -358,17 +390,16 @@ void Solver::declare_production_constraints()
         {
             if (products_[p].mineral_consumption.count(mineral_name))
             {
-                c_mineral += LinearExpr::Term(
-                    qty_produced_[p],
-                    static_cast<int64_t>(std::ceil(
-                        products_[p].mineral_consumption.at(mineral_name) * 1000000 - 1e-7)));
+                c_mineral += gross_output_[p] *
+                             static_cast<int64_t>(std::ceil(
+                                 products_[p].mineral_consumption.at(mineral_name) * rate_scale -
+                                 1e-7));
             }
         }
         cp_model_.AddLessOrEqual(c_mineral, mineral_limit);
     }
 
     // Reserve enough plant output to run every installed consumer at its blueprint rate.
-    constexpr int64_t rate_scale = 1'000'000;
     std::map<std::string, LinearExpr> crop_demand;
     for (size_t p = 0; p < products_.size(); ++p)
         for (const auto &[crop, rate] : products_[p].depot_plant_rates)
@@ -384,7 +415,7 @@ void Solver::declare_production_constraints()
             std::ceil(products_[p].production_time * rate_scale - 1e-7));
         const auto spare_capacity = factory_capacity * LinearExpr::Sum(factories_in_area_[p]) -
                                     LinearExpr::Term(qty_produced_[p], production_time);
-        if (crop_demand.count(products_[p].name))
+        if (crop_demand.count(products_[p].name) || depot_demand.count(products_[p].name))
             cp_model_.AddGreaterOrEqual(spare_capacity, 0);
         else
             cp_model_.AddLinearConstraint(spare_capacity, Domain(0, factory_capacity - 1));

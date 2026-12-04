@@ -23,6 +23,7 @@ struct Product
     std::string candidate_area;
     bool rebuilding = false;
     std::map<std::string, double> depot_plant_rates; // Items per minute per factory copy.
+    std::map<std::string, double> depot_intermediate_rates;
     bool internal_supply_only = false;
     std::map<std::string, double> coproduct_per_unit;
 

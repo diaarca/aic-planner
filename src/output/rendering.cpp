@@ -16,7 +16,8 @@ void ProductionPlan::print(std::ostream &out, const std::string &target) const
 {
     out << "\nRECIPE GRAPH: " << target << " (" << target_rate * 60 << " items/min)\n";
     for (const auto &[item, rate] : external_rates)
-        out << "  Supply " << item << " at " << rate * 60 << " units/min\n";
+        out << (depot_intermediates.count(item) ? "  Depot supply " : "  Supply ") << item
+            << " at " << rate * 60 << " units/min\n";
 
     for (const auto &step : steps)
     {
@@ -592,12 +593,15 @@ void Solver::display_solution()
                 std::cout << " [rebuilding delivery]";
             if (!products_[p].candidate_area.empty())
                 std::cout << " (" << products_[p].candidate_area << ')';
-            std::cout << ": " << produced << " units [" << total_factories << " factories]"
-                      << std::endl;
+            std::cout << ": " << produced << " units [" << total_factories << " factories]";
+            const auto gross = SolutionIntegerValue(response_, gross_output_[p]);
+            if (gross > produced)
+                std::cout << ", " << gross - produced << " additional units available in the Depot";
+            std::cout << '\n';
         }
     }
 
-    std::map<std::string, double> crop_demand;
+    std::map<std::string, double> crop_demand, intermediate_demand;
     for (size_t p = 0; p < products_.size(); ++p)
     {
         int64_t copies = 0;
@@ -605,6 +609,9 @@ void Solver::display_solution()
             copies += SolutionIntegerValue(response_, count);
         for (const auto &[crop, rate] : products_[p].depot_plant_rates)
             crop_demand[crop] += copies * rate;
+        if (copies > 0)
+            for (const auto &[item, rate] : products_[p].depot_intermediate_rates)
+                intermediate_demand[item] += copies * rate;
     }
     if (!crop_demand.empty())
     {
@@ -625,6 +632,26 @@ void Solver::display_solution()
                 }
             std::cout << crop << ": " << loops << " loops [" << demand << " depot demand / "
                       << output << " capacity]\n";
+        }
+    }
+
+    if (!intermediate_demand.empty())
+    {
+        std::cout << "\n--- Depot Intermediate Supply (units per minute) ---\n";
+        for (const auto &[item, demand] : intermediate_demand)
+        {
+            double supply = 0;
+            for (size_t p = 0; p < products_.size(); ++p)
+            {
+                const auto gross = SolutionIntegerValue(response_, gross_output_[p]);
+                const auto &product = products_[p];
+                if (!product.rebuilding && product.name == item)
+                    supply += gross - SolutionIntegerValue(response_, qty_produced_[p]);
+                if (const auto coproduct = product.coproduct_per_unit.find(item);
+                    coproduct != product.coproduct_per_unit.end())
+                    supply += gross * coproduct->second;
+            }
+            std::cout << item << ": " << supply << " supplied / " << demand << " consumed\n";
         }
     }
 
@@ -676,7 +703,7 @@ void Solver::display_solution()
         {
             if (products_[p].mineral_consumption.count(mineral.name))
                 total_consumed += products_[p].mineral_consumption.at(mineral.name) *
-                                  SolutionIntegerValue(response_, qty_produced_[p]);
+                                  SolutionIntegerValue(response_, gross_output_[p]);
         }
         for (size_t fu = 0; fu < fuels_.size(); ++fu)
         {

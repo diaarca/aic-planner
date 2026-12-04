@@ -23,6 +23,9 @@ struct RoutingResult
     std::vector<int> conflicted_stream_indices;
     std::vector<std::vector<int>> conflict_groups;
 };
+bool allows_adjacent_pipe_connection(MaterialPhase phase, const std::string &source_type,
+                                     const std::string &destination_type);
+
 // Routes a placed blueprint; returns conflicts for the placement model's retry cuts.
 RoutingResult route_conveyors(
     BlueprintLayout &layout, std::vector<StreamLink> &streams, int grid_width, int grid_height,
