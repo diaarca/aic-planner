@@ -60,6 +60,7 @@ struct BlueprintLayout
     double output_per_minute = 0;
     std::vector<std::string> startup_items;
     std::map<std::string, int> startup_stock;
+    std::map<std::string, double> coproducts_per_minute;
     int bounding_width = 0;
     int bounding_height = 0;
     int depot_length = 0;
@@ -84,6 +85,7 @@ struct BlueprintLayout
 };
 
 std::string get_facility_code(const std::string &type, int index);
+std::string uppercase_facility_code(std::string code);
 int get_facility_color(const std::string &type);
 int get_item_color(const std::string &item);
 

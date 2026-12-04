@@ -58,7 +58,7 @@ void add_pipe_distribution(const ProductionPlan &plan, FactoryNetwork &network,
         for (const auto &[item, rate] : entity.output_rates)
             if (phase(item) != MaterialPhase::Solid)
                 manufactured[item].push_back({entity.id, rate});
-    for (const auto &[item, requests] : pipe_requests)
+    for (auto &[item, requests] : pipe_requests)
     {
         if (!plan.area)
             throw std::invalid_argument("Missing configured area source for " + item);
@@ -98,6 +98,9 @@ void add_pipe_distribution(const ProductionPlan &plan, FactoryNetwork &network,
                                         plan.area->name);
         const auto &local_producers = manufactured[item];
         producers.insert(producers.end(), local_producers.begin(), local_producers.end());
+        if (plan.compact_pipe_distribution)
+            std::stable_sort(requests.begin(), requests.end(), [](const auto &a, const auto &b)
+                             { return a.rate > b.rate; });
         size_t next_producer = 0;
         std::map<int, std::vector<PipeRequest>> branches;
         for (const auto &request : requests)
@@ -106,14 +109,29 @@ void add_pipe_distribution(const ProductionPlan &plan, FactoryNetwork &network,
             std::vector<std::pair<int, double>> supplied;
             while (remaining > 1e-9)
             {
-                if (next_producer == producers.size())
+                size_t selected = next_producer;
+                if (plan.compact_pipe_distribution)
+                {
+                    // Best fit keeps a request on one outlet whenever possible.
+                    selected = producers.size();
+                    const auto score = [&](double rate)
+                    {
+                        const bool fits = rate + 1e-9 >= remaining;
+                        return std::make_pair(!fits, fits ? rate : -rate);
+                    };
+                    for (size_t i = 0; i < producers.size(); ++i)
+                        if (producers[i].rate > 1e-9 && (selected == producers.size() ||
+                            score(producers[i].rate) < score(producers[selected].rate)))
+                            selected = i;
+                }
+                if (selected == producers.size())
                     throw std::invalid_argument("Insufficient pipe production of " + item);
-                auto &producer = producers[next_producer];
+                auto &producer = producers[selected];
                 const double amount = std::min(producer.rate, remaining);
                 supplied.emplace_back(producer.destination, amount);
                 producer.rate -= amount;
                 remaining -= amount;
-                if (producer.rate <= 1e-9)
+                if (!plan.compact_pipe_distribution && producer.rate <= 1e-9)
                     ++next_producer;
             }
 
@@ -129,7 +147,11 @@ void add_pipe_distribution(const ProductionPlan &plan, FactoryNetwork &network,
                 supplied.emplace_back(merge, combined);
             }
             int receiver = request.destination;
-            if (request.controlled)
+            const bool dedicated_feed = plan.compact_pipe_distribution && requests.size() == 1 &&
+                                        supplied.size() == 1 &&
+                                        !entities[supplied.front().first].site &&
+                                        entities[supplied.front().first].output_rates.size() == 1;
+            if (request.controlled && !dedicated_feed)
             {
                 receiver = router_node(plan.pipe_valve, item, request.rate);
                 entities[receiver].pipe_limit_per_minute = request.rate * 60;

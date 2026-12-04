@@ -324,6 +324,28 @@ void Solver::declare_production_constraints()
         }
     }
 
+    constexpr int64_t coproduct_scale = 1'000'000;
+    std::map<std::string, LinearExpr> coproducts;
+    for (size_t p = 0; p < products_.size(); ++p)
+        for (const auto &[item, rate] : products_[p].coproduct_per_unit)
+            coproducts[item] += LinearExpr::Term(
+                qty_produced_[p], static_cast<int64_t>(std::ceil(rate * coproduct_scale - 1e-7)));
+    for (auto &[item, stored] : coproducts)
+    {
+        if (const auto produced = production_by_item.find(item); produced != production_by_item.end())
+            stored += produced->second * coproduct_scale;
+        int64_t divisor = 1;
+        if (const auto fuel = fuel_map.find(item); fuel != fuel_map.end())
+        {
+            divisor = static_cast<int64_t>(fuels_[fuel->second].duration);
+            stored = stored * divisor - LinearExpr::Term(num_batteries_active_[fuel->second],
+                                                         60 * coproduct_scale);
+        }
+        const auto capacity = static_cast<int64_t>(
+            region_.storage / (inventory_horizon_hours * 60.0) * coproduct_scale * divisor);
+        cp_model_.AddLessOrEqual(stored, capacity);
+    }
+
     // Mineral limits
     for (size_t m = 0; m < mineral_limits_.size(); ++m)
     {
@@ -706,12 +728,33 @@ void Solver::declare_power_constraints()
     for (const auto &area : areas_)
         static_demand +=
             static_cast<int64_t>(facility_power_consumption(area.area_facilities, facility_power_));
+    const int64_t max_power_allowed = static_cast<int64_t>(region_.base_power) - static_demand;
+    const bool has_fuel_blueprint =
+        std::any_of(products_.begin(), products_.end(), [&](const Product &product)
+                    {
+                        return !product.rebuilding &&
+                               std::any_of(fuels_.begin(), fuels_.end(), [&](const Fuel &fuel)
+                                           { return fuel.name == product.name && fuel.power > 0; });
+                    });
+    bool reported_power_limit = false;
 
     LinearExpr c_power_cons;
     for (size_t p = 0; p < products_.size(); ++p)
     {
         const auto factory_power = static_cast<int64_t>(
             facility_power_consumption(products_[p].factory_facilities, facility_power_));
+        if (!has_fuel_blueprint && factory_power > max_power_allowed)
+        {
+            if (!reported_power_limit)
+            {
+                log(LogLevel::Info, "No fuel blueprint is available. Fixed infrastructure uses ",
+                    static_demand, " W of ", region_.base_power, " W, leaving ",
+                    max_power_allowed, " W for factories");
+                reported_power_limit = true;
+            }
+            log(LogLevel::Info, products_[p].layout_key(), " needs ", factory_power,
+                " W per factory and exceeds available base power");
+        }
         if (factory_power > 0)
         {
             for (size_t a = 0; a < areas_.size(); ++a)
@@ -724,7 +767,6 @@ void Solver::declare_power_constraints()
             LinearExpr::Term(num_batteries_active_[fu], -static_cast<int64_t>(fuels_[fu].power));
     }
 
-    int64_t max_power_allowed = static_cast<int64_t>(region_.base_power) - static_demand;
     cp_model_.AddLessOrEqual(c_power_cons, max_power_allowed);
 }
 

@@ -347,6 +347,9 @@ void validate(Dataset &data)
     for (auto &area : data.areas)
     {
         unique(areas, area.name, "area");
+        if (wuling)
+            require(area.power_pylon != "power_diffuser_1",
+                    "Use the Xiranite Pylon for Wuling area " + area.name);
         number(area.pac_width, area.name + " width", true);
         number(area.pac_height, area.name + " height", true);
         require(std::floor(area.pac_width) == area.pac_width && area.pac_width <= 1000 &&

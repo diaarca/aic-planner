@@ -1,6 +1,8 @@
 #include "aic-planner/blueprint/blueprint_layout.hpp"
+#include "aic-planner/production/production_network.hpp"
 #include "aic-planner/regional/solver.hpp"
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <iomanip>
 #include <iostream>
@@ -9,9 +11,75 @@
 namespace aic
 {
 using namespace operations_research::sat;
+
+void ProductionPlan::print(std::ostream &out, const std::string &target) const
+{
+    out << "\nRECIPE GRAPH: " << target << " (" << target_rate * 60 << " items/min)\n";
+    for (const auto &[item, rate] : external_rates)
+        out << "  Supply " << item << " at " << rate * 60 << " units/min\n";
+
+    for (const auto &step : steps)
+    {
+        const auto &recipe = *step.recipe;
+        const auto write_materials = [&](const auto &materials)
+        {
+            if (materials.empty())
+                out << "(none)";
+            const char *separator = "";
+            for (const auto &material : materials)
+            {
+                out << separator << material.amount << " " << material.item;
+                separator = " + ";
+            }
+        };
+        out << "  ";
+        write_materials(recipe.ingredients);
+        out << " -> " << (recipe.id.empty() ? recipe.name : recipe.id) << " -> ";
+        write_materials(recipe.products);
+        out << " (" << step.instances << " x " << step.facility->name << ", "
+            << step.cycles_per_second * 60 << " cycles/min";
+        if (recipe.environment != 0)
+            out << ", environment " << recipe.environment;
+        out << ")\n";
+    }
+
+    for (const auto &[item, rate] : coproduct_rates)
+        out << "  To Depot " << item << " at " << rate * 60 << " units/min\n";
+    for (const auto &[item, treatment] : disposal)
+        out << "  Treat " << item << " at " << treatment.second * 60 << " units/min in "
+            << treatment.first->name << '\n';
+    out.flush();
+}
+
+void FactoryNetwork::print(std::ostream &out, const std::string &target) const
+{
+    out << "\nPRODUCTION NETWORK: " << target << " (" << entities.size() << " facilities, "
+        << streams.size() << " streams)\n";
+    for (const auto &entity : entities)
+    {
+        out << "  [" << entity.id << "] " << entity.name;
+        if (entity.recipe)
+        {
+            const auto &recipe = *entity.recipe;
+            out << " (" << (recipe.id.empty() ? recipe.name : recipe.id) << ")";
+        }
+        out << '\n';
+    }
+    for (const auto &stream : streams)
+    {
+        const auto phase = stream.phase == MaterialPhase::Gas      ? "gas"
+                           : stream.phase == MaterialPhase::Liquid ? "liquid"
+                                                                    : "solid";
+        out << "  [" << stream.src_entity << "] out " << stream.src_port_idx << " -> ["
+            << stream.dst_entity << "] in " << stream.dst_port_idx << " | " << stream.item
+            << " at " << stream.rate * 60 << " units/min (" << phase << ")\n";
+    }
+    out.flush();
+}
+
 int get_facility_color(const std::string &type)
 {
-    if (type == "power_diffuser_1")
+    if (type == "power_diffuser_1" || type == "power_diffuser_2")
         return 226;
     if (type == "unloader")
     {
@@ -105,6 +173,8 @@ std::string get_facility_code(const std::string &type, int instance_idx = 0)
 {
     if (type == "power_diffuser_1")
         return "EP";
+    if (type == "power_diffuser_2")
+        return "XP";
     if (type == "unloader")
         return "U" + std::to_string(instance_idx + 1);
     if (type == "splitter")
@@ -135,6 +205,13 @@ std::string get_facility_code(const std::string &type, int instance_idx = 0)
     if (type.size() >= 2)
         return type.substr(0, 2);
     return "XX";
+}
+
+std::string uppercase_facility_code(std::string code)
+{
+    for (char &character : code)
+        character = static_cast<char>(std::toupper(static_cast<unsigned char>(character)));
+    return code;
 }
 
 // A terminal cell is two columns wide. Spread longer facility codes across its footprint.
@@ -185,6 +262,8 @@ void BlueprintLayout::print() const
                  "=============================\033[0m\n\n";
 
     std::cout << "  Net output: " << output_per_minute << " items/min\n";
+    for (const auto &[item, rate] : coproducts_per_minute)
+        std::cout << "  To Depot: " << item << " at " << rate << " items/min\n";
     if (!fixed_area.empty())
         std::cout << "  Area: " << fixed_area << " at (" << area_origin.first << ", "
                   << area_origin.second << ")\n";
@@ -439,7 +518,8 @@ void BlueprintLayout::print() const
     {
         std::cout << "  \033[48;5;" << e.color_code << "m  \033[0m "
                   << "\033[1m[" << std::left << std::setw(2) << e.code << "]\033[0m " << std::left
-                  << std::setw(26) << e.name << " | Size: " << std::setw(4)
+                  << std::setw(26) << (e.type == "power_diffuser_2" ? "Xiranite Pylon" : e.name)
+                  << " | Size: " << std::setw(4)
                   << (std::to_string(e.width) + "x" + std::to_string(e.height))
                   << " | Rot: " << std::right << std::setw(3) << e.rotation << "°"
                   << " | Pos: (" << std::setw(2) << e.x << "," << std::setw(2) << e.y << ")";
@@ -985,8 +1065,12 @@ void Solver::display_area_layouts()
             for (const auto &entity : layout.entities)
                 facility_types.insert(entity.type);
         for (const auto &type : facility_types)
+        {
+            const auto code = get_facility_code(type, 0);
             std::cout << "  \033[48;5;" << get_facility_color(type) << "m  \033[0m ["
-                      << get_facility_code(type, 0) << "] " << type << '\n';
+                      << (region_.market_region == "domain_2" ? uppercase_facility_code(code) : code)
+                      << "] " << (type == "power_diffuser_2" ? "Xiranite Pylon" : type) << '\n';
+        }
 
         std::set<std::string> unique_area_items;
         for (const auto &[cell, item] : conveyor_items)

@@ -27,6 +27,6 @@ struct PlantModule
 PlantModule make_plant_module(const FactoryNetwork &network, const FactoryEntity &picker, int pylon,
                               int stash, bool folded, int rotation);
 void add_plant_transit_stock(const FactoryNetwork &network, BlueprintLayout &layout);
-std::map<int, int> add_plant_pylons(FactoryNetwork &network, const RecipeGraph &graph);
+std::map<int, int> add_plant_pylons(FactoryNetwork &network, const Facility *pylon);
 void fix_plant_paths(FactoryNetwork &network, const BlueprintLayout &layout, bool standalone);
 } // namespace aic

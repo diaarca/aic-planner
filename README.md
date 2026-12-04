@@ -82,13 +82,19 @@ nix develop
 configure
 build
 ./build/bin/aic_planner --validate data/test
-./build/bin/aic_planner --no-layouts data/test
+./build/bin/aic_planner data/test
 check
 ```
 
 The terminal project targets macOS and Linux. `check` configures, builds, and runs the offline regression suite.
 
-Run without `--no-layouts` to show the terminal factory maps. Diagnostics go to stderr; solutions go to stdout. Select diagnostic detail with `--log-level error|warning|info|debug`.
+A normal run reports blueprint generation progress and displays the regional plan. Combine these options to inspect the stages of a run.
+
+- `--show-recipe-graph` prints the selected recipes, their inputs and outputs per cycle, and the planned supply and production rates.
+- `--show-production-network` prints the individual facilities and the material flows between their ports before placement.
+- `--show-blueprints` prints each successfully routed factory map as it becomes available and then continues to regional optimization.
+
+Use `--blueprints-only` to print the factory blueprints and skip regional optimization. The `--product`, `--plant-loop`, and `--seed-loop` options also print the selected blueprints. Use `--no-layouts` to hide factory and regional maps while keeping any requested graph views. Progress and diagnostics go to stderr. Plans and requested views go to stdout. Select diagnostic detail with `--log-level error|warning|info|debug`.
 
 `--validate` checks inputs and material balances without running placement. Invalid datasets and unsupported explicitly selected recipe chains fail validation. With automatic recipes, unsupported targets are reported and counted. Ordinary planning skips unsupported targets and fails if no blueprint can be generated or the regional solve fails. Use `--blueprints-only` to require successful placement and routing for every requested target.
 

@@ -27,5 +27,6 @@ struct RoutingResult
 RoutingResult route_conveyors(
     BlueprintLayout &layout, std::vector<StreamLink> &streams, int grid_width, int grid_height,
     std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max(),
-    bool allow_overpasses = true, bool allow_pipe_over_belt = false);
+    bool allow_overpasses = true, bool allow_pipe_over_belt = false,
+    const std::vector<int> &priority_streams = {});
 } // namespace aic

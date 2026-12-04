@@ -21,6 +21,36 @@ std::vector<Port> solid_ports(const std::vector<Port> &ports)
     return result;
 }
 
+FactoryEntity make_unloader(FactoryNetwork &network, const Facility &unloader,
+                            const std::string &item, double rate)
+{
+    FactoryEntity source;
+    source.id = network.entities.size();
+    source.type = "unloader";
+    source.name = "unloader_" + item + "_" + std::to_string(++network.total_unloaders);
+    source.base_w = unloader.width;
+    source.base_h = unloader.height;
+    source.is_unloader = true;
+    source.needs_power = unloader.needs_power;
+    source.item_produced = item;
+    source.output_rates[item] = rate;
+    Port outlet = unloader.outputs.front();
+    if (outlet.fx == 0 && outlet.fy == 1)
+    {
+        source.base_rotation = 180;
+        outlet.x = unloader.width - 1 - outlet.x;
+        outlet.y = unloader.height - 1 - outlet.y;
+        outlet.fx = -outlet.fx;
+        outlet.fy = -outlet.fy;
+    }
+    if (outlet.fx != 0 || outlet.fy != -1 || outlet.type != TransportMedium::Solid)
+        throw std::invalid_argument("Unsupported depot outlet orientation");
+    source.outputs.push_back(outlet);
+    bind_ports(RecipeProduct{item, rate, MaterialPhase::Solid, {}}, source.outputs,
+               source.output_ports);
+    return source;
+}
+
 int64_t denominator(double rate)
 {
     for (int64_t value = 1; value <= 10000; ++value)
@@ -160,6 +190,16 @@ FactoryNetwork build_factory_network(const ProductionPlan &plan, const std::stri
         for (int i = 0; i < count; ++i)
             add_factory_consumer(network, counts, *facility, item, rate / count, phase(item));
     }
+    for (const auto &[item, rate] : plan.coproduct_rates)
+    {
+        const auto &loader = *plan.coproduct_loader;
+        const double capacity = solid_ports(loader.inputs).size() * transport_capacity(MaterialPhase::Solid);
+        if (capacity <= 0)
+            throw std::invalid_argument("Depot Loader has no solid input for " + item);
+        const int count = std::ceil(rate / capacity - 1e-8);
+        for (int i = 0; i < count; ++i)
+            add_factory_consumer(network, counts, loader, item, rate / count, MaterialPhase::Solid);
+    }
     FactoryEntity sink;
     sink.id = entities.size();
     sink.name = sink.type = stash.name;
@@ -192,33 +232,9 @@ FactoryNetwork build_factory_network(const ProductionPlan &plan, const std::stri
                 static_cast<int>(std::ceil(external * solid_belt_seconds_per_item - 1e-8));
             for (int index = 0; index < number; ++index)
             {
-                FactoryEntity source;
-                source.id = entities.size();
-                source.type = "unloader";
-                source.name = "unloader_" + item + "_" + std::to_string(++network.total_unloaders);
-                source.base_w = unloader.width;
-                source.base_h = unloader.height;
-                source.is_unloader = true;
-                source.needs_power = unloader.needs_power;
-                source.item_produced = item;
-                source.output_rates[item] = external / number;
+                auto source = make_unloader(network, unloader, item, external / number);
                 source.dedicated_destination = destination;
-                Port outlet = unloader.outputs.front();
-                if (outlet.fx == 0 && outlet.fy == 1)
-                {
-                    source.base_rotation = 180;
-                    outlet.x = unloader.width - 1 - outlet.x;
-                    outlet.y = unloader.height - 1 - outlet.y;
-                    outlet.fx = -outlet.fx;
-                    outlet.fy = -outlet.fy;
-                }
-                if (outlet.fx != 0 || outlet.fy != -1 || outlet.type != TransportMedium::Solid)
-                    throw std::invalid_argument("Unsupported depot outlet orientation");
-                source.outputs.push_back(outlet);
-                if (plan.area)
-                    bind_ports(RecipeProduct{item, external / number, phase(item), {}},
-                               source.outputs, source.output_ports);
-                entities.push_back(source);
+                entities.push_back(std::move(source));
             }
         }
     }
@@ -316,6 +332,14 @@ FactoryNetwork build_factory_network(const ProductionPlan &plan, const std::stri
                                 choices.emplace_back(index, used);
                                 reservations[{entity, index}].push_back(used);
                                 chosen += used;
+                                if (plan.compact_pipe_distribution)
+                                {
+                                    const auto &machine = entities[entity];
+                                    const auto &port = input ? machine.inputs[index] : machine.outputs[index];
+                                    const int offset = port.fx == 0 ? port.x : port.y;
+                                    const int span = port.fx == 0 ? machine.base_w : machine.base_h;
+                                    objective += LinearExpr::Term(used, std::min(offset, span - 1 - offset));
+                                }
                                 if (input && index == destination.activation_port)
                                 {
                                     auto feed = model.NewIntVar(Domain(0, lane_capacity));
@@ -463,5 +487,59 @@ FactoryNetwork build_factory_network(const ProductionPlan &plan, const std::stri
                  fixed});
         }
     return network;
+}
+bool transfer_depot_intermediate(FactoryNetwork &network, const Facility &loader,
+                                 const Facility &unloader)
+{
+    const auto port = std::find_if(loader.inputs.begin(), loader.inputs.end(),
+                                   [](const Port &input) { return input.type == TransportMedium::Solid; });
+    if (port == loader.inputs.end() || network.entities.size() > 248)
+        return false;
+    auto chosen = network.streams.end();
+    int best = 0;
+    for (auto it = network.streams.begin(); it != network.streams.end(); ++it)
+    {
+        if (it->phase != MaterialPhase::Solid || !it->fixed_path.empty())
+            continue;
+        const auto &source = network.entities[it->src_entity];
+        const auto &destination = network.entities[it->dst_entity];
+        if (!source.recipe || !destination.recipe || !source.seed_loop.empty() ||
+            !destination.seed_loop.empty() || source.array_field || destination.array_field)
+            continue;
+        const int pipes = std::count_if(destination.inputs.begin(), destination.inputs.end(),
+                                         [](const Port &input) { return input.type == TransportMedium::Pipe; });
+        if (pipes > best)
+        {
+            chosen = it;
+            best = pipes;
+        }
+    }
+    if (chosen == network.streams.end())
+        return false;
+
+    const auto original = *chosen;
+    const int loader_id = network.entities.size();
+    FactoryEntity receiver;
+    receiver.id = loader_id;
+    receiver.type = loader.name;
+    receiver.name = loader.name + "_" + original.item;
+    receiver.base_w = loader.width;
+    receiver.base_h = loader.height;
+    receiver.needs_power = loader.needs_power;
+    receiver.inputs = {*port};
+    receiver.input_rates[original.item] = original.rate;
+    network.entities.push_back(std::move(receiver));
+
+    auto sender = make_unloader(network, unloader, original.item, original.rate);
+    sender.dedicated_destination = original.dst_entity;
+    const int unloader_id = sender.id;
+    network.entities.push_back(std::move(sender));
+
+    chosen->dst_entity = loader_id;
+    chosen->dst_port_idx = 0;
+    chosen->fixed_ports = true;
+    network.streams.push_back({unloader_id, 0, original.dst_entity, original.dst_port_idx,
+                               original.item, original.rate, {}, MaterialPhase::Solid, true});
+    return true;
 }
 } // namespace aic

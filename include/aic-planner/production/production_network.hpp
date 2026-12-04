@@ -41,8 +41,12 @@ struct FactoryNetwork
     int root_entity_id = -1, stash_entity_id = -1;
     int total_unloaders = 0, unloader_width = 0;
     const DepotBusPiece *delivery = nullptr;
+
+    void print(std::ostream &out, const std::string &target) const;
 };
 FactoryNetwork build_factory_network(const ProductionPlan &plan, const std::string &target,
                                      const Facility &stash, const Facility &unloader,
                                      const DepotBusPiece *delivery = nullptr);
+bool transfer_depot_intermediate(FactoryNetwork &network, const Facility &loader,
+                                 const Facility &unloader);
 } // namespace aic

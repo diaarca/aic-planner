@@ -25,5 +25,7 @@ struct BlueprintOptions
     BlueprintAlgorithm algorithm = BlueprintAlgorithm::CpSatGrouped;
     bool depot_plants = false;
     const Area *local_area = nullptr;
+    bool show_recipe_graph = false;
+    bool show_production_network = false;
 };
 } // namespace aic

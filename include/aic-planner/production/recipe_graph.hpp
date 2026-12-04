@@ -2,6 +2,7 @@
 #include "aic-planner/data/area.hpp"
 #include "aic-planner/data/facility.hpp"
 #include "aic-planner/data/mineral.hpp"
+#include <iosfwd>
 #include <map>
 #include <set>
 
@@ -45,11 +46,16 @@ struct ProductionPlan
     const Facility *pipe_converger = nullptr;
     const Facility *pipe_valve = nullptr;
     std::map<std::string, std::pair<const Facility *, double>> disposal;
+    std::map<std::string, double> coproduct_rates;
+    const Facility *coproduct_loader = nullptr;
     const Recipe *final_recipe = nullptr;
+    bool compact_pipe_distribution = false;
 
     std::set<std::string> depot_plants;
     std::vector<std::string> startup_items;
     std::map<std::string, int> startup_stock;
+
+    void print(std::ostream &out, const std::string &target) const;
 };
 
 std::string array_mode(const Recipe &recipe);
@@ -66,7 +72,8 @@ class RecipeGraph
     std::vector<SeedLoopSpec> seed_loops() const;
     ProductionPlan plan_target(const std::string &target,
                                const std::set<const Recipe *> &excluded_final = {},
-                               bool depot_plants = false) const;
+                               bool depot_plants = false,
+                               bool prefer_simple_network = false) const;
     void validate_target(const std::string &item) const;
 
   private:

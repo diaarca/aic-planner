@@ -100,7 +100,10 @@ LayoutSignature layout_signature(const FactoryNetwork &network, const Production
                             plan.external_rates.count(entity.item_consumed) != 0, entity.loop_role,
                             loop_id,
                             canonical_id(entity.loop_partner), canonical_id(entity.loop_harvest),
-                            port_geometry(entity.inputs), port_geometry(entity.outputs)});
+                            port_geometry(entity.inputs), port_geometry(entity.outputs),
+                            entity.site ? json::array({entity.site->x, entity.site->y,
+                                                      entity.site->rotation})
+                                        : json()});
     }
 
     std::map<std::pair<int, int>, int> stream_by_port;
@@ -112,8 +115,8 @@ LayoutSignature layout_signature(const FactoryNetwork &network, const Production
     {
         signature.stream_order.push_back(index);
         const auto &stream = streams[index];
-        links.push_back(
-            {port.first, port.second, canonical_id(stream.dst_entity), stream.dst_port_idx});
+        links.push_back({port.first, port.second, canonical_id(stream.dst_entity), stream.dst_port_idx,
+                         stream.phase, stream.fixed_ports});
     }
     signature.key =
         json::array({grid_width, grid_height, complex, standalone_plant,
@@ -245,6 +248,36 @@ std::map<int, std::vector<int>> dependency_rows(const FactoryNetwork &network, b
     }
     return rows;
 }
+
+std::map<int, std::vector<int>> dependency_columns(const FactoryNetwork &network)
+{
+    std::vector<std::vector<int>> predecessors(network.entities.size());
+    for (const auto &stream : network.streams)
+        predecessors[stream.dst_entity].push_back(stream.src_entity);
+    std::vector<int> depth(network.entities.size(), -1), order{network.root_entity_id};
+    depth[network.root_entity_id] = 0;
+    for (size_t i = 0; i < order.size(); ++i)
+        for (const int predecessor : predecessors[order[i]])
+            if (depth[predecessor] < 0)
+            {
+                depth[predecessor] = depth[order[i]] + 1;
+                order.push_back(predecessor);
+            }
+    const int deepest = depth[order.back()];
+    std::map<int, std::vector<int>> stages;
+    stages[0] = {};
+    for (const auto &entity : network.entities)
+    {
+        if (entity.is_unloader)
+            stages[0].push_back(entity.id);
+        else if (entity.recipe && !entity.array_field && entity.seed_loop.empty() &&
+                 depth[entity.id] >= 0)
+            stages[deepest - depth[entity.id] + 1].push_back(entity.id);
+    }
+    if (stages[0].empty() || stages.size() < 3)
+        return {};
+    return stages;
+}
 } // namespace
 
 BlueprintSolver::BlueprintSolver(const std::vector<Facility> &facilities,
@@ -261,7 +294,9 @@ BlueprintSolver::BlueprintSolver(const std::vector<Facility> &facilities,
         throw std::invalid_argument("Invalid blueprint search options");
     const auto id = options.local_area && !options.local_area->power_pylon.empty()
                         ? options.local_area->power_pylon
-                        : "power_diffuser_1";
+                        : (options.local_area ? "power_diffuser_2" : "power_diffuser_1");
+    if (options.local_area && id == "power_diffuser_1")
+        throw std::invalid_argument("Use the Xiranite Pylon for " + options.local_area->name);
     const auto pylon = std::find_if(facilities.begin(), facilities.end(),
                                     [&](const Facility &facility)
                                     {
@@ -307,10 +342,38 @@ bool BlueprintSolver::solve(Product &product, BlueprintLayout &layout, bool reus
     if (!options_.local_area)
         return solve_plan(product, layout, graph_.plan_target(product.name, {}, options_.depot_plants),
                           reuse_only);
-    if (reuse_only)
-        return false;
     std::set<const Recipe *> excluded;
     std::string failure;
+    bool attempted_pipe_network = false;
+    std::optional<ProductionPlan> alternative;
+    bool prepared_alternative = false, routed_alternative = false;
+    const auto prepare_alternative = [&]()
+    {
+        if (prepared_alternative)
+            return;
+        prepared_alternative = true;
+        try
+        {
+            alternative = graph_.plan_target(product.name, {}, false, true);
+        }
+        catch (const std::invalid_argument &error)
+        {
+            log(LogLevel::Debug, options_.local_area->name, "/", product.name,
+                ": alternate production network unavailable: ", error.what());
+        }
+    };
+    const auto route = [&](const ProductionPlan &plan)
+    {
+        try
+        {
+            return solve_plan(product, layout, plan, reuse_only);
+        }
+        catch (const std::invalid_argument &error)
+        {
+            failure = error.what();
+            return false;
+        }
+    };
     for (int attempt = 0; attempt < 3; ++attempt)
     {
         ProductionPlan plan;
@@ -318,24 +381,42 @@ bool BlueprintSolver::solve(Product &product, BlueprintLayout &layout, bool reus
         {
             plan = graph_.plan_target(product.name, excluded);
         }
-        catch (const std::invalid_argument &)
-        {
-            if (excluded.empty())
-                throw;
-            break;
-        }
-        try
-        {
-            if (solve_plan(product, layout, plan))
-                return true;
-        }
         catch (const std::invalid_argument &error)
         {
-            failure = error.what();
+            if (excluded.empty())
+                failure = error.what();
+            break;
         }
+        attempted_pipe_network |= std::any_of(plan.phases.begin(), plan.phases.end(),
+                                               [](const auto &entry)
+                                               { return entry.second != MaterialPhase::Solid; });
+        if (attempt == 0 && !reuse_only && attempted_pipe_network && plan.steps.size() >= 10)
+        {
+            prepare_alternative();
+            if (alternative)
+            {
+                log(LogLevel::Debug, product.name, ": trying the routing-oriented production network");
+                routed_alternative = true;
+                if (route(*alternative))
+                    return true;
+            }
+        }
+        if (route(plan))
+            return true;
         if (!plan.final_recipe)
             break;
         excluded.insert(plan.final_recipe);
+    }
+    if (!reuse_only && !routed_alternative && (attempted_pipe_network || !failure.empty()))
+    {
+        prepare_alternative();
+        if (alternative)
+        {
+            log(LogLevel::Debug, options_.local_area->name, "/", product.name,
+                ": retrying with an alternative production network");
+            if (route(*alternative))
+                return true;
+        }
     }
     if (!failure.empty())
         throw std::invalid_argument(failure);
@@ -348,13 +429,18 @@ bool BlueprintSolver::solve_plan(Product &product, BlueprintLayout &layout,
     layout = BlueprintLayout{};
     status_ = BlueprintStatus::Infeasible;
     const auto &blueprint_name = product.name;
+    if (!reuse_only && options_.show_recipe_graph)
+        plan.print(std::cout, product.layout_key());
     layout.output_per_minute = plan.target_rate * 60;
     layout.startup_items = plan.startup_items;
     layout.startup_stock = plan.startup_stock;
     product.production_time = 1.0 / plan.target_rate;
     product.mineral_consumption.clear();
     product.depot_plant_rates.clear();
+    product.coproduct_per_unit.clear();
     product.factory_facilities.clear();
+    for (const auto &[item, rate] : plan.coproduct_rates)
+        product.coproduct_per_unit[item] = rate / plan.target_rate;
     for (const auto &[item, rate] : plan.external_rates)
         if (plan.depot_plants.count(item))
             product.depot_plant_rates[item] = rate * 60;
@@ -370,7 +456,18 @@ bool BlueprintSolver::solve_plan(Product &product, BlueprintLayout &layout,
         graph_.facility(delivery ? delivery->facility
                                  : (use_depot_loader ? "loader_1" : "protocol_stash")),
         graph_.facility("unloader"), delivery);
-    const auto module_pylons = add_plant_pylons(network, graph_);
+    if (plan.compact_pipe_distribution && plan.coproduct_rates.empty() && plan.area &&
+        !plan.area->depot_bus.empty() && network.streams.size() >= 40 &&
+        transfer_depot_intermediate(network, graph_.facility("loader_1"), graph_.facility("unloader")))
+        log(LogLevel::Debug, blueprint_name, ": transferring ", network.streams.back().item,
+            " between production stages through the Depot");
+    if (plan.area && !electric_pylon_ &&
+        std::any_of(network.entities.begin(), network.entities.end(),
+                    [](const auto &entity) { return entity.needs_power; }))
+        throw std::invalid_argument("No enabled power pylon in " + plan.area->name);
+    const auto module_pylons = add_plant_pylons(network, electric_pylon_);
+    if (!reuse_only && options_.show_production_network)
+        network.print(std::cout, product.layout_key());
     const auto &entities = network.entities;
     for (const auto &entity : entities)
         if (!entity.array_field)
@@ -411,25 +508,41 @@ bool BlueprintSolver::solve_plan(Product &product, BlueprintLayout &layout,
 
     auto finish = [&]
     {
+        layout.coproducts_per_minute.clear();
+        for (const auto &[item, rate] : plan.coproduct_rates)
+            layout.coproducts_per_minute[item] = rate * 60;
         if (options_.algorithm == BlueprintAlgorithm::RowExpansion)
             add_plant_transit_stock(network, layout);
         for (const auto &item : layout.startup_items)
+        {
+            const bool seed_feed = std::any_of(plan.steps.begin(), plan.steps.end(), [&](const auto &step)
+            {
+                return step.facility->name == "seed_picking_unit" &&
+                       std::any_of(step.recipe->ingredients.begin(), step.recipe->ingredients.end(),
+                                   [&](const auto &ingredient) { return ingredient.item == item; });
+            });
             log(LogLevel::Info, blueprint_name, ": initialize recycling with ",
-                layout.startup_stock.at(item), " x ", item, " in the seed-picking units (once)");
+                layout.startup_stock.at(item), " x ", item,
+                seed_feed ? " in the seed-picking units (once)" : " in the recycling circuit (once)");
+        }
         product.factory_width = layout.bounding_width;
         product.factory_height = layout.bounding_height;
         product.factory_depot = layout.depot_length;
+        if (plan.area)
+            for (auto &entity : layout.entities)
+                entity.code = uppercase_facility_code(entity.code);
         if (electric_pylon_ && layout.entities.size() > entities.size())
             product.factory_facilities[electric_pylon_->name] +=
                 layout.entities.size() - entities.size();
         status_ = BlueprintStatus::Success;
         return true;
     };
-    auto signature = plan.area ? LayoutSignature{}
-                               : layout_signature(network, plan, grid_w, grid_h, complex_network,
-                                                  standalone_plant);
+    const bool cacheable = !network.delivery && !plan.disperser && !plan.projector;
+    auto signature = cacheable ? layout_signature(network, plan, grid_w, grid_h, complex_network,
+                                                   standalone_plant)
+                               : LayoutSignature{};
     if (const auto found = routed_layouts_.find(signature.key);
-        !plan.area && found != routed_layouts_.end())
+        cacheable && found != routed_layouts_.end())
     {
         const auto &cached = found->second;
         log(LogLevel::Info, blueprint_name, ": reusing routed layout from ",
@@ -439,8 +552,11 @@ bool BlueprintSolver::solve_plan(Product &product, BlueprintLayout &layout,
             layout.entities[signature.entity_order[i]] =
                 cached.layout.entities[cached.entity_order[i]];
         for (size_t i = 0; i < signature.stream_order.size(); ++i)
-            layout.conveyor_paths[signature.stream_order[i]] =
-                cached.layout.conveyor_paths[cached.stream_order[i]];
+        {
+            const int destination = signature.stream_order[i], source = cached.stream_order[i];
+            layout.conveyor_paths[destination] = cached.layout.conveyor_paths[source];
+            layout.path_phases[destination] = cached.layout.path_phases[source];
+        }
         layout.product_name = blueprint_name;
         layout.output_per_minute = plan.target_rate * 60;
         layout.startup_items = plan.startup_items;
@@ -456,7 +572,7 @@ bool BlueprintSolver::solve_plan(Product &product, BlueprintLayout &layout,
         anchored};
     if (!generate_layout(problem, network, layout))
         return false;
-    if (!plan.area)
+    if (cacheable)
         routed_layouts_.emplace(std::move(signature.key),
                                 RoutedLayout{layout, std::move(signature.entity_order),
                                              std::move(signature.stream_order)});
@@ -466,6 +582,12 @@ bool BlueprintSolver::solve_plan(Product &product, BlueprintLayout &layout,
 bool BlueprintSolver::generate_layout(const PlacementProblem &problem, const FactoryNetwork &network,
                                       BlueprintLayout &layout)
 {
+    const bool routing_first = problem.anchored && problem.plan.compact_pipe_distribution &&
+                               problem.plan.coproduct_rates.empty() && network.streams.size() >= 40 &&
+                               options_.placement_seconds > 0 &&
+                               options_.algorithm != BlueprintAlgorithm::RowExpansion;
+    if (routing_first && solve_placement(problem, network, {}, layout, true))
+        return true;
     switch (options_.algorithm)
     {
     case BlueprintAlgorithm::CpSatGrouped:
@@ -481,9 +603,31 @@ bool BlueprintSolver::generate_layout(const PlacementProblem &problem, const Fac
             }
             log(LogLevel::Info, problem.name, ": retrying without dependency rows");
         }
+        if (problem.anchored && options_.placement_seconds > 0)
+        {
+            const auto columns = dependency_columns(network);
+            if (!columns.empty())
+            {
+                log(LogLevel::Debug, problem.name, ": trying mixed-material dependency columns");
+                auto candidate = layout;
+                if (solve_placement(problem, network, columns, candidate, false, true))
+                {
+                    layout = std::move(candidate);
+                    return true;
+                }
+            }
+        }
         [[fallthrough]];
     case BlueprintAlgorithm::CpSat:
-        return solve_placement(problem, network, {}, layout);
+        if (solve_placement(problem, network, {}, layout))
+            return true;
+        if (problem.anchored && options_.placement_seconds > 0 && !routing_first)
+        {
+            log(LogLevel::Debug, problem.plan.area->name, "/", problem.name,
+                ": retrying placement for routing feasibility");
+            return solve_placement(problem, network, {}, layout, true);
+        }
+        return false;
     case BlueprintAlgorithm::RowExpansion:
         if (problem.plan.area)
             throw std::invalid_argument("Row expansion requires a blueprint without area-local logistics");
@@ -494,12 +638,13 @@ bool BlueprintSolver::generate_layout(const PlacementProblem &problem, const Fac
 
 bool BlueprintSolver::solve_placement(const PlacementProblem &problem, FactoryNetwork network,
                                       const std::map<int, std::vector<int>> &stages,
-                                      BlueprintLayout &layout)
+                                      BlueprintLayout &layout, bool feasibility_only, bool columns)
 {
     const auto depot_input = [&](const std::string &item)
     { return problem.plan.external_rates.count(item) != 0; };
     const auto &blueprint_name = problem.name;
     const auto &plan = problem.plan;
+    const auto placement_name = plan.area ? plan.area->name + "/" + blueprint_name : blueprint_name;
     const auto &module_pylons = problem.module_pylons;
     const int grid_w = problem.grid_w, grid_h = problem.grid_h;
     const bool complex_network = problem.complex_network,
@@ -507,10 +652,14 @@ bool BlueprintSolver::solve_placement(const PlacementProblem &problem, FactoryNe
     const bool staged = !stages.empty();
     const auto &entities = network.entities;
     auto &streams = network.streams;
+    const bool minimize_wiring = feasibility_only && streams.size() >= 25;
     const int root_entity_id = network.root_entity_id, stash_entity_id = network.stash_entity_id;
     const int total_unloaders = network.total_unloaders, unloader_width = network.unloader_width;
     const bool local_bus = plan.area && !plan.area->depot_bus.empty();
-    const bool loader = plan.area && plan.area->output_to_depot_bus && !network.delivery;
+    const auto is_loader = [&](int id) { return plan.area && entities[id].type == "loader_1"; };
+    const int loader_count = std::count_if(entities.begin(), entities.end(),
+                                          [&](const auto &entity) { return is_loader(entity.id); });
+    const int loader_width = loader_count ? graph_.facility("loader_1").width : 0;
     auto obstacles = plan.area ? plan.area->depot_bus : std::vector<DepotBusPiece>{};
     if (plan.area && plan.area->rebuilding_port && !network.delivery)
         obstacles.push_back(*plan.area->rebuilding_port);
@@ -521,8 +670,8 @@ bool BlueprintSolver::solve_placement(const PlacementProblem &problem, FactoryNe
                 fixed_tiles.emplace(x, y);
     const auto attachment_points = local_bus ? depot_attachments(*plan.area, unloader_width)
                                              : std::vector<std::tuple<int, int, int>>{};
-    const auto loader_points = loader
-                                   ? depot_attachments(*plan.area, entities[stash_entity_id].base_w)
+    const auto loader_points = loader_count
+                                   ? depot_attachments(*plan.area, loader_width)
                                    : std::vector<std::tuple<int, int, int>>{};
     if (total_unloaders && plan.area && !local_bus)
         throw std::invalid_argument("No Depot Bus configured in " + plan.area->name);
@@ -600,7 +749,7 @@ bool BlueprintSolver::solve_placement(const PlacementProblem &problem, FactoryNe
             model.AddEquality(posY[i], grid_h - 1);
             model.AddLessOrEqual(posX[i], grid_w - bw);
         }
-        if ((entities[i].is_unloader && local_bus) || (i == stash_entity_id && loader))
+        if ((entities[i].is_unloader && local_bus) || is_loader(i))
         {
             IntVar rotation = model.NewIntVar(Domain(0, 3));
             LinearExpr value;
@@ -675,6 +824,24 @@ bool BlueprintSolver::solve_placement(const PlacementProblem &problem, FactoryNe
     for (size_t i = 0; i < intX.size(); ++i)
     {
         no_overlap.AddRectangle(intX[i], intY[i]);
+    }
+    if (problem.anchored && !options_.blueprint_size && !feasibility_only)
+    {
+        // The area can afford routing channels between free-standing machines.
+        auto channels = model.AddNoOverlap2D();
+        for (const auto &entity : entities)
+        {
+            if (entity.is_unloader || entity.site || entity.projection || entity.array_field ||
+                !entity.seed_loop.empty() ||
+                is_loader(entity.id) || (entity.id == stash_entity_id && network.delivery))
+                continue;
+            const int id = entity.id;
+            constexpr int gap = 2;
+            const auto right = model.NewIntVar(Domain(0, grid_w + gap));
+            const auto top = model.NewIntVar(Domain(0, grid_h + gap));
+            channels.AddRectangle(model.NewIntervalVar(posX[id], effW[id] + gap, right),
+                                  model.NewIntervalVar(posY[id], effH[id] + gap, top));
+        }
     }
     for (const auto &entity : entities)
     {
@@ -846,11 +1013,46 @@ bool BlueprintSolver::solve_placement(const PlacementProblem &problem, FactoryNe
         }
     }
 
-    if (staged)
+    std::optional<IntVar> extra_row_gap;
+    if (staged && columns)
     {
+        const auto *previous = &stages.at(0);
+        for (const auto &[stage, column] : stages)
+        {
+            if (stage == 0)
+                continue;
+            for (const int id : column)
+            {
+                model.AddEquality(posX[id], posX[column.front()]);
+                model.AddGreaterOrEqual(posX[id], posX[previous->front()] + effW[previous->front()] + 3);
+            }
+            previous = &column;
+        }
+    }
+    else if (staged)
+    {
+        if (problem.anchored)
+            extra_row_gap = model.NewIntVar(Domain(0, 3));
         std::vector<int> projected_x(N, -1);
         const auto *previous = &stages.at(0);
+        bool depot_row_fits = !local_bus;
         if (local_bus)
+        {
+            // Rotation-zero attachments are ordered by X. Count disjoint slots on each row.
+            std::map<int, std::pair<int, int>> slots;
+            for (const auto &[x, y, rotation] : attachment_points)
+            {
+                if (rotation != 0)
+                    continue;
+                auto &[next_x, count] = slots[y];
+                if (x >= next_x)
+                {
+                    next_x = x + unloader_width;
+                    depot_row_fits |= ++count >= K;
+                }
+            }
+        }
+        if (local_bus && depot_row_fits)
             for (const int id : *previous)
             {
                 model.AddEquality(posY[id], posY[previous->front()]);
@@ -861,7 +1063,9 @@ bool BlueprintSolver::solve_placement(const PlacementProblem &problem, FactoryNe
             if (stage == 0)
                 continue;
             // Wide rows need room for lateral movement between their port banks.
-            const int gap = previous->size() >= 8 || row.size() >= 8 ? 4 : problem.anchored ? 2 : 1;
+            LinearExpr gap = previous->size() >= 8 || row.size() >= 8 ? 4 : problem.anchored ? 2 : 1;
+            if (extra_row_gap)
+                gap += *extra_row_gap;
             for (const int id : row)
             {
                 model.AddEquality(posY[id], posY[row.front()]);
@@ -874,6 +1078,8 @@ bool BlueprintSolver::solve_placement(const PlacementProblem &problem, FactoryNe
         // Order each row by the X coordinates of its downstream port banks.
         for (auto stage = stages.rbegin(); stage != stages.rend(); ++stage)
         {
+            if (stage->first == 0 && !depot_row_fits)
+                continue;
             std::vector<std::pair<int, int>> ordered;
             int width = 0;
             for (const int id : stage->second)
@@ -912,7 +1118,7 @@ bool BlueprintSolver::solve_placement(const PlacementProblem &problem, FactoryNe
     }
 
     // Root packaging unit: inputs face North toward intermediate converters, outputs face South
-    if (entities[root_entity_id].type == "packaging_unit")
+    if (entities[root_entity_id].type == "packaging_unit" && !columns && !feasibility_only)
     {
         model.AddEquality(rotB[root_entity_id][2], 1); // rot 180: inputs North, outputs South
     }
@@ -973,39 +1179,10 @@ bool BlueprintSolver::solve_placement(const PlacementProblem &problem, FactoryNe
                 IntVar ay = model.NewIntVar(Domain(0, grid_h - 1));
                 model.AddEquality(ax, posX[i] + px + fx);
                 model.AddEquality(ay, posY[i] + py + fy);
-                for (const auto &piece : obstacles)
-                {
-                    const auto left = model.NewBoolVar(), right = model.NewBoolVar();
-                    const auto below = model.NewBoolVar(), above = model.NewBoolVar();
-                    model.AddLessThan(ax, piece.x).OnlyEnforceIf(left);
-                    model.AddGreaterOrEqual(ax, piece.x + piece.width).OnlyEnforceIf(right);
-                    model.AddLessThan(ay, piece.y).OnlyEnforceIf(below);
-                    model.AddGreaterOrEqual(ay, piece.y + piece.height).OnlyEnforceIf(above);
-                    model.AddBoolOr({left, right, below, above});
-                }
-
-                // Port access cell must NOT be covered by any other entity j !=
-                // i
-                for (int j = 0; j < N; ++j)
-                {
-                    if (j == i)
-                        continue;
-                    BoolVar left = model.NewBoolVar();
-                    BoolVar right = model.NewBoolVar();
-                    BoolVar below = model.NewBoolVar();
-                    BoolVar above = model.NewBoolVar();
-
-                    model.AddLessOrEqual(ax, posX[j] - 1).OnlyEnforceIf(left);
-                    model.AddGreaterOrEqual(ax, posX[j] + effW[j]).OnlyEnforceIf(right);
-                    model.AddLessOrEqual(ay, posY[j] - 1).OnlyEnforceIf(below);
-                    model.AddGreaterOrEqual(ay, posY[j] + effH[j]).OnlyEnforceIf(above);
-
-                    model.AddBoolOr({left, right, below, above});
-                }
-
-                // For multi-input facilities (e.g. packaging_unit), also ensure the 2nd tile in
-                // front is clear
-                if (is_input && ent.inputs.size() > 2 && ent.loop_harvest < 0 && !standalone_plant)
+                // Compact placement reserves a straight approach to busy input banks.
+                // The feasibility pass lets routes turn on the first tile.
+                if (!feasibility_only && is_input && ent.inputs.size() > 2 &&
+                    ent.loop_harvest < 0 && !standalone_plant)
                 {
                     IntVar ax2 = model.NewIntVar(Domain(0, grid_w - 1));
                     IntVar ay2 = model.NewIntVar(Domain(0, grid_h - 1));
@@ -1088,15 +1265,7 @@ bool BlueprintSolver::solve_placement(const PlacementProblem &problem, FactoryNe
         return nullptr;
     };
 
-    struct ActivePort
-    {
-        int stream_idx;
-        IntVar ax;
-        IntVar ay;
-    };
-    std::vector<ActivePort> active_ports;
-
-    LinearExpr stream_dist;
+    LinearExpr stream_dist, metered_dist;
     for (size_t s_idx = 0; s_idx < streams.size(); ++s_idx)
     {
         const auto &s = streams[s_idx];
@@ -1110,29 +1279,44 @@ bool BlueprintSolver::solve_placement(const PlacementProblem &problem, FactoryNe
             model.AddAbsEquality(dy, src_pa->ay - dst_pa->ay);
             stream_dist += dx + dy;
 
-            active_ports.push_back({static_cast<int>(s_idx), src_pa->ax, src_pa->ay});
-            active_ports.push_back({static_cast<int>(s_idx), dst_pa->ax, dst_pa->ay});
-        }
-    }
-
-    // Active ports of distinct streams must not occupy the exact same access tile
-    for (size_t i = 0; i < active_ports.size(); ++i)
-    {
-        for (size_t j = i + 1; j < active_ports.size(); ++j)
-        {
-            if (active_ports[i].stream_idx != active_ports[j].stream_idx)
+            if (minimize_wiring)
             {
-                BoolVar diff_x = model.NewBoolVar();
-                BoolVar diff_y = model.NewBoolVar();
-                model.AddNotEqual(active_ports[i].ax, active_ports[j].ax).OnlyEnforceIf(diff_x);
-                model.AddNotEqual(active_ports[i].ay, active_ports[j].ay).OnlyEnforceIf(diff_y);
-                model.AddBoolOr({diff_x, diff_y});
+                // Keep dedicated waste treatment local so its pipe needs only one tile.
+                const auto waste = plan.disposal.find(s.item);
+                const bool dedicated_waste = waste != plan.disposal.end() &&
+                    entities[s.dst_entity].type == waste->second.first->name &&
+                    std::abs(s.rate - entities[s.dst_entity].input_rates.at(s.item)) < 1e-8;
+                if (dedicated_waste)
+                    model.AddEquality(dx + dy, 0);
+                if (entities[s.src_entity].pipe_limit_per_minute > 0)
+                    metered_dist += dx + dy;
             }
+
+            // Both ports of one stream may face the same access tile.
+            const auto separate = model.NewBoolVar();
+            model.AddEquality(dx + dy, 0).OnlyEnforceIf(separate.Not());
+            model.AddGreaterThan(dx + dy, 0).OnlyEnforceIf(separate);
+            no_overlap.AddRectangle(model.NewFixedSizeIntervalVar(src_pa->ax, 1),
+                                    model.NewFixedSizeIntervalVar(src_pa->ay, 1));
+            no_overlap.AddRectangle(model.NewOptionalFixedSizeIntervalVar(dst_pa->ax, 1, separate),
+                                    model.NewOptionalFixedSizeIntervalVar(dst_pa->ay, 1, separate));
         }
     }
 
     // Objective: prioritize compact bounding box and wirelength
-    model.Minimize(bbox_w * 100 + bbox_h * 100 + stream_dist * (staged ? 25 : 5));
+    if (minimize_wiring)
+        model.Minimize(stream_dist + metered_dist * 8);
+    else if (!feasibility_only)
+    {
+        LinearExpr footprint = (bbox_w + bbox_h) * (columns ? 10 : 100);
+        if (problem.anchored)
+        {
+            const auto longest_side = model.NewIntVar(Domain(1, std::max(grid_w, grid_h)));
+            model.AddMaxEquality(longest_side, {bbox_w, bbox_h});
+            footprint += longest_side * 30;
+        }
+        model.Minimize(footprint + stream_dist * (columns ? 20 : staged ? 25 : 5));
+    }
 
     if (complex_network && !standalone_plant && !staged && !problem.anchored)
     {
@@ -1252,6 +1436,77 @@ bool BlueprintSolver::solve_placement(const PlacementProblem &problem, FactoryNe
                 }
     }
 
+    if (minimize_wiring && streams.size() >= 40)
+    {
+        // Warm-start packing with a force-directed embedding of the material connections.
+        std::vector<std::pair<double, double>> centers;
+        const int slots = static_cast<int>(std::ceil(std::sqrt(N)));
+        for (const auto &entity : entities)
+        {
+            if (entity.site)
+                centers.emplace_back(entity.site->x + entity.base_w / 2.0,
+                                     entity.site->y + entity.base_h / 2.0);
+            else
+                centers.emplace_back((entity.id % slots + 1.0) * grid_w / (slots + 1),
+                                     (entity.id / slots + 1.0) * grid_h / (slots + 1));
+        }
+        for (int iteration = 0; iteration < 100; ++iteration)
+        {
+            std::vector<std::pair<double, double>> moves(N);
+            for (const auto &stream : streams)
+            {
+                const int from = stream.src_entity, to = stream.dst_entity;
+                const double dx = (centers[to].first - centers[from].first) * 0.06;
+                const double dy = (centers[to].second - centers[from].second) * 0.06;
+                moves[from].first += dx;
+                moves[from].second += dy;
+                moves[to].first -= dx;
+                moves[to].second -= dy;
+            }
+            for (int a = 0; a < N; ++a)
+                for (int b = a + 1; b < N; ++b)
+                {
+                    const double dx = centers[b].first - centers[a].first;
+                    const double dy = centers[b].second - centers[a].second;
+                    const double span_x = (entities[a].base_w + entities[b].base_w) / 2.0 + 3;
+                    const double span_y = (entities[a].base_h + entities[b].base_h) / 2.0 + 3;
+                    if (std::abs(dx) >= span_x || std::abs(dy) >= span_y)
+                        continue;
+                    if (span_x - std::abs(dx) < span_y - std::abs(dy))
+                    {
+                        const double shift = std::copysign((span_x - std::abs(dx)) * 0.5, dx);
+                        moves[a].first -= shift;
+                        moves[b].first += shift;
+                    }
+                    else
+                    {
+                        const double shift = std::copysign((span_y - std::abs(dy)) * 0.5, dy);
+                        moves[a].second -= shift;
+                        moves[b].second += shift;
+                    }
+                }
+            for (const auto &entity : entities)
+                if (!entity.site)
+                {
+                    const int id = entity.id;
+                    centers[id].first = std::clamp(centers[id].first + moves[id].first, 0.0,
+                                                   double(grid_w - 1));
+                    centers[id].second = std::clamp(centers[id].second + moves[id].second, 0.0,
+                                                    double(grid_h - 1));
+                }
+        }
+        for (const auto &entity : entities)
+            if (!entity.site && !entity.is_unloader && !entity.projection && !entity.array_field &&
+                entity.seed_loop.empty() && entity.id != stash_entity_id)
+            {
+                const int id = entity.id;
+                const int x = std::lround(centers[id].first - entity.base_w / 2.0);
+                const int y = std::lround(centers[id].second - entity.base_h / 2.0);
+                model.AddHint(posX[id], std::clamp(x, 0, std::max(0, grid_w - entity.base_w)));
+                model.AddHint(posY[id], std::clamp(y, 0, std::max(0, grid_h - entity.base_h)));
+            }
+    }
+
     SatParameters params;
     const double placement_limit =
         options_.placement_seconds <= 0
@@ -1261,9 +1516,20 @@ bool BlueprintSolver::solve_placement(const PlacementProblem &problem, FactoryNe
                    : (complex_network ? std::max(options_.placement_seconds, 6.0)
                                       : options_.placement_seconds));
     params.set_max_time_in_seconds(placement_limit);
-    params.set_stop_after_first_solution(complex_network && !staged && !problem.anchored);
+    params.set_stop_after_first_solution((feasibility_only && !minimize_wiring) ||
+                                         (complex_network && !staged && !problem.anchored));
+    if (feasibility_only)
+    {
+        params.set_cp_model_probing_level(0);
+        params.set_linearization_level(0);
+    }
+    if (minimize_wiring)
+        params.set_repair_hint(true);
     params.set_num_search_workers(8);
     params.set_random_seed(42);
+
+    log(LogLevel::Debug, placement_name, ": placement model with ", N, " entities and ",
+        streams.size(), " streams");
 
     const int max_conveyor_attempts = options_.max_attempts;
     int attempted_placements = 0;
@@ -1292,7 +1558,7 @@ bool BlueprintSolver::solve_placement(const PlacementProblem &problem, FactoryNe
 
     for (int attempt = 1; best_layout || attempt <= max_conveyor_attempts; ++attempt)
     {
-        params.set_random_seed(42 + attempt * 17);
+        params.set_random_seed(42 + attempt * 17 + (plan.compact_pipe_distribution ? 101 : 0));
         auto placement_model = model.Build();
         if (staged || problem.anchored || best_layout)
         {
@@ -1300,14 +1566,18 @@ bool BlueprintSolver::solve_placement(const PlacementProblem &problem, FactoryNe
             if (remaining <= 0)
                 break;
             // Leave time in the initial staged budget for routing and another placement.
-            const double candidate_time =
-                problem.anchored ? std::min(5.0, placement_limit / 8) : placement_limit / 2;
+            double candidate_time = placement_limit / 2;
+            if (minimize_wiring)
+                candidate_time = std::min(candidate_time, remaining * 0.75);
+            else if (feasibility_only)
+                candidate_time = remaining;
+            else if (problem.anchored)
+                candidate_time = placement_limit / (attempt == 1 ? 3 : 6);
             params.set_max_time_in_seconds(best_layout ? remaining
                                                        : std::min(remaining, candidate_time));
         }
         Model cp_model;
         cp_model.Add(NewSatParameters(params));
-        ++attempted_placements;
         CpSolverResponse response = SolveCpModel(placement_model, &cp_model);
 
         if (response.status() != CpSolverStatus::OPTIMAL &&
@@ -1322,12 +1592,13 @@ bool BlueprintSolver::solve_placement(const PlacementProblem &problem, FactoryNe
                 continue;
             status_ = response.status() == CpSolverStatus::INFEASIBLE ? BlueprintStatus::Infeasible
                                                                       : BlueprintStatus::Timeout;
-            log(staged ? LogLevel::Debug : LogLevel::Warning, blueprint_name, ": ",
+            log(staged ? LogLevel::Debug : LogLevel::Warning, placement_name, ": ",
                 status_ == BlueprintStatus::Timeout ? "placement search timed out"
                                                     : "placement model infeasible");
             return false;
         }
 
+        ++attempted_placements;
         layout.entities.clear();
         std::map<std::string, int> type_instance_count;
         for (int i = 0; i < N; ++i)
@@ -1348,9 +1619,18 @@ bool BlueprintSolver::solve_placement(const PlacementProblem &problem, FactoryNe
 
         fix_plant_paths(network, layout, standalone_plant);
         layout.blocked_tiles.assign(fixed_tiles.begin(), fixed_tiles.end());
-        const auto routing =
-            route_conveyors(layout, streams, grid_w, grid_h, deadline, options_.allow_overpasses,
-                            plan.area && plan.area->allow_pipe_over_belt);
+        auto candidate_streams = streams;
+        const bool mixed_crossings = plan.area && plan.area->allow_pipe_over_belt;
+        auto routing = route_conveyors(layout, candidate_streams, grid_w, grid_h, deadline,
+                                       options_.allow_overpasses, mixed_crossings);
+        if (mixed_crossings && !routing.feasible && !routing.conflicted_stream_indices.empty() &&
+            routing.conflicted_stream_indices.size() <= std::max<size_t>(3, streams.size() / 5))
+        {
+            candidate_streams = streams;
+            routing = route_conveyors(layout, candidate_streams, grid_w, grid_h, deadline,
+                                      options_.allow_overpasses, mixed_crossings,
+                                      routing.conflicted_stream_indices);
+        }
         const auto &conflicted_stream_indices = routing.conflicted_stream_indices;
         bool complete = routing.feasible;
         std::vector<std::pair<int, int>> reserved_cells;
@@ -1364,19 +1644,18 @@ bool BlueprintSolver::solve_placement(const PlacementProblem &problem, FactoryNe
                 complete = place_electric_pylons(layout, network, *electric_pylon_, grid_w, grid_h,
                                                  reserved_cells, deadline);
         }
-        if (Clock::now() >= deadline)
+        if (!complete && Clock::now() >= deadline)
             break;
         if (complete)
         {
             if (!best_layout && attempt > 1)
             {
-                log(LogLevel::Debug, "Routing feasible for ", blueprint_name, " on attempt ",
+                log(LogLevel::Debug, "Routing feasible for ", placement_name, " on attempt ",
                     attempt);
             }
 
             layout.product_name = blueprint_name;
-            layout.depot_length =
-                total_unloaders * unloader_width + (loader ? entities[stash_entity_id].base_w : 0);
+            layout.depot_length = total_unloaders * unloader_width + loader_count * loader_width;
             layout.needed_climates.clear();
             layout.emitted_climates.clear();
             for (const auto &entity : entities)
@@ -1419,7 +1698,7 @@ bool BlueprintSolver::solve_placement(const PlacementProblem &problem, FactoryNe
                 const auto repair_deadline =
                     best_layout ? Clock::time_point::min()
                                 : std::min(deadline, Clock::now() + std::chrono::seconds(1));
-                compact_routed_blueprint(layout, streams, std::move(reserved_cells),
+                compact_routed_blueprint(layout, candidate_streams, std::move(reserved_cells),
                                          repair_deadline);
             }
             if (!best_layout)
@@ -1455,16 +1734,29 @@ bool BlueprintSolver::solve_placement(const PlacementProblem &problem, FactoryNe
         else if (routing.feasible)
         {
             power_coverage_failed = true;
-            log(LogLevel::Debug, blueprint_name,
+            log(LogLevel::Debug, placement_name,
                 ": could not place pylons for routed layout on attempt ", attempt);
         }
         else
-            log(LogLevel::Debug, "Routing conflict for ", blueprint_name, " on attempt ", attempt,
-                ": ", conflicted_stream_indices.size(),
-                " conflicted streams; adding placement cuts");
+        {
+            log(LogLevel::Debug, "Routing conflict for ", placement_name, " on attempt ", attempt,
+                ": ", conflicted_stream_indices.size(), " conflicted streams, ",
+                SolutionIntegerValue(response, stream_dist), " tiles of Manhattan wirelength");
+            if (problem.anchored && conflicted_stream_indices.size() <= 4)
+                for (const int index : conflicted_stream_indices)
+                {
+                    const auto &stream = candidate_streams[index];
+                    log(LogLevel::Debug, "  ", stream.item, " from ", entities[stream.src_entity].name,
+                        " to ", entities[stream.dst_entity].name);
+                }
+            if (extra_row_gap && attempted_placements % 2 == 0 && attempted_placements <= 6)
+                model.AddGreaterOrEqual(*extra_row_gap, attempted_placements / 2);
+        }
 
         std::vector<BoolVar> entity_matches(N);
         std::vector<BoolVar> not_matches;
+        if (minimize_wiring)
+            model.ClearHints();
         for (int i = 0; i < N; ++i)
         {
             int sol_x = SolutionIntegerValue(response, posX[i]);
@@ -1477,6 +1769,13 @@ bool BlueprintSolver::solve_placement(const PlacementProblem &problem, FactoryNe
                     sol_r = r;
                     break;
                 }
+            }
+
+            if (minimize_wiring)
+            {
+                model.AddHint(posX[i], sol_x);
+                model.AddHint(posY[i], sol_y);
+                model.AddHint(rotB[i][sol_r], true);
             }
 
             BoolVar match_x = model.NewBoolVar();
@@ -1578,8 +1877,15 @@ bool BlueprintSolver::solve_placement(const PlacementProblem &problem, FactoryNe
         return true;
     }
 
+    if (attempted_placements == 0)
+    {
+        status_ = BlueprintStatus::Timeout;
+        log(staged ? LogLevel::Debug : LogLevel::Warning, placement_name,
+            ": placement search timed out");
+        return false;
+    }
     status_ = BlueprintStatus::RoutingExhausted;
-    log(staged ? LogLevel::Debug : LogLevel::Warning, blueprint_name,
+    log(staged ? LogLevel::Debug : LogLevel::Warning, placement_name,
         power_coverage_failed ? ": routing and power coverage search exhausted after "
                               : ": routing search exhausted after ",
         attempted_placements, " placements");

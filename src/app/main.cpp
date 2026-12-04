@@ -133,6 +133,8 @@ int main(int argc, char *argv[])
         blueprint_options.compact_seconds = options.compact_seconds;
         blueprint_options.allow_overpasses = options.enkad_directory.empty();
         blueprint_options.blueprint_size = options.blueprint_size;
+        blueprint_options.show_recipe_graph = options.show_recipe_graph;
+        blueprint_options.show_production_network = options.show_production_network;
         blueprint_options.depot_plants = options.depot_plants.value_or(!wuling);
         blueprint_options.algorithm = options.blueprint_algorithm.value_or(
             wuling ? BlueprintAlgorithm::CpSatGrouped : BlueprintAlgorithm::RowExpansion);
@@ -150,6 +152,10 @@ int main(int argc, char *argv[])
         if (!options.enkad_directory.empty())
             std::filesystem::create_directories(options.enkad_directory);
         size_t exported = 0;
+        size_t requested_blueprints = data.products.size();
+        const bool inspect_blueprints = options.blueprints_only || !options.target.empty();
+        const bool show_blueprints = !options.no_layouts &&
+                                     (options.show_blueprints || inspect_blueprints);
         std::set<std::string> generated;
         std::vector<Product> producible_products;
         std::map<std::string, BlueprintLayout> layouts;
@@ -179,14 +185,23 @@ int main(int argc, char *argv[])
                             error.what());
                     continue;
                 }
-                generated.insert(target.layout_key());
-                log(LogLevel::Info, "Blueprint generated for ", product.layout_key(), " at ",
-                    layout.output_per_minute, " units/min");
-                for (const auto &[plant, rate] : product.depot_plant_rates)
-                    log(LogLevel::Info, product.name, ": unload ", rate, " x ", plant,
-                        " per minute from the depot per factory");
-                if (!options.no_layouts)
+                const bool new_target = generated.insert(target.layout_key()).second;
+                if (inspect_blueprints)
+                {
+                    log(LogLevel::Info, "Blueprint generated for ", product.layout_key(), " at ",
+                        layout.output_per_minute, " units/min");
+                    for (const auto &[plant, rate] : product.depot_plant_rates)
+                        log(LogLevel::Info, product.name, ": unload ", rate, " x ", plant,
+                            " per minute from the depot per factory");
+                }
+                else if (new_target)
+                    log(LogLevel::Info, "Blueprint progress: ", generated.size(), "/",
+                        requested_blueprints);
+                if (show_blueprints)
+                {
                     layout.print();
+                    std::cout.flush();
+                }
                 if (!options.enkad_directory.empty() && !target_exported)
                     try
                     {
@@ -206,12 +221,10 @@ int main(int argc, char *argv[])
         };
         for (const auto &target : data.products)
             generate(target, false);
-        if (!wuling)
-            for (const auto &target : data.products)
-                if (!generated.count(target.layout_key()))
-                    generate(target, true);
+        for (const auto &target : data.products)
+            if (!generated.count(target.layout_key()))
+                generate(target, true);
 
-        size_t requested_blueprints = data.products.size();
         std::set<std::string> crops;
         for (const auto &product : producible_products)
             for (const auto &[crop, rate] : product.depot_plant_rates)

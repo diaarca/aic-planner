@@ -9,6 +9,7 @@ std::string cli_usage()
 {
     return "Usage: aic_planner [--log-level error|warning|info|debug] [--validate] [--no-layouts] "
            "[--list-products] [--product name] [--blueprints-only] [--solve-seconds seconds] "
+           "[--show-recipe-graph] [--show-production-network] [--show-blueprints] "
            "[--blueprint-algorithm cp-sat|cp-sat-grouped|row-expansion] "
            "[--blueprint-size WIDTHxHEIGHT] [--depot-plants|--embedded-plants] "
            "[--placement-seconds seconds] "
@@ -127,6 +128,12 @@ CliOptions parse_cli(int argc, const char *const argv[])
             set_command(Command::Validate);
         else if (argument == "--no-layouts")
             options.no_layouts = true;
+        else if (argument == "--show-recipe-graph")
+            options.show_recipe_graph = true;
+        else if (argument == "--show-production-network")
+            options.show_production_network = true;
+        else if (argument == "--show-blueprints")
+            options.show_blueprints = true;
         else if (argument == "--depot-plants" || argument == "--embedded-plants")
         {
             const bool depot = argument == "--depot-plants";
@@ -152,6 +159,10 @@ CliOptions parse_cli(int argc, const char *const argv[])
     if (options.depot_plants.has_value() && options.command != Command::Plan)
         throw std::invalid_argument(
             "--depot-plants and --embedded-plants require blueprint generation");
+    if (options.command != Command::Plan &&
+        (options.show_recipe_graph || options.show_production_network || options.show_blueprints))
+        throw std::invalid_argument(
+            "--show-recipe-graph, --show-production-network and --show-blueprints require planning");
     if (options.target_kind != TargetKind::SaleProduct)
     {
         if (options.command != Command::Plan)

@@ -117,7 +117,7 @@ std::vector<SeedLoopSpec> RecipeGraph::seed_loops() const
 
 ProductionPlan RecipeGraph::plan_target(const std::string &target,
                                          const std::set<const Recipe *> &excluded_final,
-                                         bool depot_plants) const
+                                         bool depot_plants, bool prefer_simple_network) const
 {
     using namespace operations_research;
     using Choice = std::pair<const Facility *, const Recipe *>;
@@ -286,9 +286,10 @@ ProductionPlan RecipeGraph::plan_target(const std::string &target,
                                                              climate_for(*choice.second) ||
                                                              field_for(*choice.second);
                                                   });
-    MPSolver solver("production_balance", fixed_feeds ? MPSolver::CBC_MIXED_INTEGER_PROGRAMMING
-                                                      : MPSolver::GLOP_LINEAR_PROGRAMMING);
-    if (fixed_feeds)
+    const bool integer_plan = fixed_feeds || prefer_simple_network;
+    MPSolver solver("production_balance", integer_plan ? MPSolver::CBC_MIXED_INTEGER_PROGRAMMING
+                                                       : MPSolver::GLOP_LINEAR_PROGRAMMING);
+    if (integer_plan)
         solver.SetTimeLimit(absl::Seconds(4));
     std::map<std::string, MPConstraint *> balances;
     for (const auto &item : items)
@@ -307,11 +308,12 @@ ProductionPlan RecipeGraph::plan_target(const std::string &target,
         for (const auto &[item, coefficient] : coefficients)
             balances.at(item)->SetCoefficient(rate, coefficient);
         // Minimize occupied machine capacity, with power as a small tie-breaker.
+        const double machine_cost = machine->width * machine->height + machine->power * 0.01;
         solver.MutableObjective()->SetCoefficient(
-            rate, cycle_time(*recipe) * (machine->width * machine->height + machine->power * 0.01));
+            rate, cycle_time(*recipe) * (prefer_simple_network ? 0.01 : machine_cost));
         const auto *climate = climate_for(*recipe);
         const auto *field = field_for(*recipe);
-        if (area_ && (machine->activation || climate || field))
+        if (prefer_simple_network || (area_ && (machine->activation || climate || field)))
         {
             auto *instances = solver.MakeIntVar(0, 200, recipe->id + "_instances");
             auto *capacity = solver.MakeRowConstraint(-solver.infinity(), 0);
@@ -330,7 +332,17 @@ ProductionPlan RecipeGraph::plan_target(const std::string &target,
                     feeds["item_gas_xiranite"] += projector.feed / 60;
             for (const auto &[item, amount] : feeds)
                 balances.at(item)->SetCoefficient(instances, -amount);
-            solver.MutableObjective()->SetCoefficient(instances, 0.01);
+            const auto pipe_materials = [](const auto &materials)
+            {
+                return std::count_if(materials.begin(), materials.end(), [](const auto &material)
+                                     { return material.phase != MaterialPhase::Solid; });
+            };
+            solver.MutableObjective()->SetCoefficient(
+                instances, prefer_simple_network
+                               ? machine_cost + 4 * (pipe_materials(recipe->ingredients) +
+                                                     pipe_materials(recipe->products) +
+                                                     !!machine->activation + !!climate)
+                               : 0.01);
             counted[recipe] = instances;
         }
     }
@@ -347,6 +359,19 @@ ProductionPlan RecipeGraph::plan_target(const std::string &target,
                         (machine->width * machine->height + machine->power * 0.01) / capacity);
                     disposal.emplace(item, std::make_pair(machine, sink));
                 }
+    std::map<std::string, MPVariable *> coproducts;
+    if (prefer_simple_network && area_ && !area_->depot_bus.empty() && facilities_.count("loader_1"))
+        for (const auto &[machine, recipe] : choices)
+            if (recipe->products.size() > 1)
+                for (const auto &product : recipe->products)
+                    if (product.item != target && product.phase == MaterialPhase::Solid &&
+                        !coproducts.count(product.item))
+                    {
+                        auto *sink = solver.MakeNumVar(0, solver.infinity(), product.item + "_depot");
+                        balances.at(product.item)->SetCoefficient(sink, -1);
+                        solver.MutableObjective()->SetCoefficient(sink, 4.0);
+                        coproducts.emplace(product.item, sink);
+                    }
     std::map<std::string, MPVariable *> supplies;
     for (const auto &item : items)
         if (external(item))
@@ -394,7 +419,8 @@ ProductionPlan RecipeGraph::plan_target(const std::string &target,
             const double output = nominal_output(index);
             rates[index]->SetBounds(cycles, cycles);
             balances.at(target)->SetBounds(output, output);
-            if (solver.Solve() == MPSolver::OPTIMAL)
+            const auto result = solver.Solve();
+            if (result == MPSolver::OPTIMAL || (prefer_simple_network && result == MPSolver::FEASIBLE))
             {
                 target_rate = output;
                 selected_final = choices[index].second;
@@ -412,6 +438,12 @@ ProductionPlan RecipeGraph::plan_target(const std::string &target,
     plan.target_rate = target_rate;
     plan.area = area_;
     plan.final_recipe = selected_final;
+    plan.compact_pipe_distribution = prefer_simple_network;
+    for (const auto &[item, sink] : coproducts)
+        if (sink->solution_value() > 1e-9)
+            plan.coproduct_rates[item] = sink->solution_value();
+    if (!plan.coproduct_rates.empty())
+        plan.coproduct_loader = &facility("loader_1");
     plan.phases = std::move(phases);
     if (area_)
     {

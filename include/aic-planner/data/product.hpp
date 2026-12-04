@@ -24,6 +24,7 @@ struct Product
     bool rebuilding = false;
     std::map<std::string, double> depot_plant_rates; // Items per minute per factory copy.
     bool internal_supply_only = false;
+    std::map<std::string, double> coproduct_per_unit;
 
     std::string layout_key() const
     {

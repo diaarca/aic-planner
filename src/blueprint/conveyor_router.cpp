@@ -3,9 +3,11 @@
 #include <array>
 #include <cmath>
 #include <limits>
+#include <numeric>
 #include <queue>
 #include <random>
 #include <set>
+#include <tuple>
 
 namespace aic
 {
@@ -13,7 +15,7 @@ namespace
 {
 // Match each port bank to neighboring machines without changing its active ports.
 void normalize_port_order(const BlueprintLayout &layout, std::vector<StreamLink> &streams,
-                          bool input)
+                          bool input, const std::set<std::pair<int, int>> &direct_access)
 {
     std::map<std::pair<int, MaterialPhase>, std::vector<size_t>> banks;
     for (size_t index = 0; index < streams.size(); ++index)
@@ -43,6 +45,12 @@ void normalize_port_order(const BlueprintLayout &layout, std::vector<StreamLink>
             }
         if (ports.size() != indices.size())
             continue;
+        if (std::any_of(ports.begin(), ports.end(), [&](const auto &entry)
+                        {
+                            const auto &port = entry.first;
+                            return direct_access.count({port.x + port.fx, port.y + port.fy});
+                        }))
+            continue;
         const bool horizontal = std::abs(ports.back().first.x - ports.front().first.x) >=
                                 std::abs(ports.back().first.y - ports.front().first.y);
         std::sort(ports.begin(), ports.end(),
@@ -71,7 +79,8 @@ void normalize_port_order(const BlueprintLayout &layout, std::vector<StreamLink>
 
 RoutingResult route_conveyors(BlueprintLayout &layout, std::vector<StreamLink> &streams, int grid_w,
                               int grid_h, std::chrono::steady_clock::time_point deadline,
-                              bool allow_overpasses, bool allow_pipe_over_belt)
+                              bool allow_overpasses, bool allow_pipe_over_belt,
+                              const std::vector<int> &priority_streams)
 {
     // -------------------------------------------------------------
     // PathFinder Negotiated Congestion Conveyor Router
@@ -145,8 +154,27 @@ RoutingResult route_conveyors(BlueprintLayout &layout, std::vector<StreamLink> &
     std::vector<StreamEndpoints> stream_endpoints(streams.size());
     std::set<std::pair<int, int>> all_port_access_cells;
 
-    normalize_port_order(layout, streams, false);
-    normalize_port_order(layout, streams, true);
+    std::set<std::pair<int, int>> direct_access;
+    if (allow_pipe_over_belt)
+    {
+        const auto access = [&](int id, int index, bool input) -> std::optional<std::pair<int, int>>
+        {
+            if (id < 0 || id >= static_cast<int>(layout.entities.size()))
+                return std::nullopt;
+            for (const auto &port : layout.entities[id].ports)
+                if (port.is_input == input && index-- == 0)
+                    return std::make_pair(port.x + port.fx, port.y + port.fy);
+            return std::nullopt;
+        };
+        for (const auto &stream : streams)
+        {
+            const auto source = access(stream.src_entity, stream.src_port_idx, false);
+            if (source && source == access(stream.dst_entity, stream.dst_port_idx, true))
+                direct_access.insert(*source);
+        }
+    }
+    normalize_port_order(layout, streams, false, direct_access);
+    normalize_port_order(layout, streams, true, direct_access);
 
     for (size_t s_idx = 0; s_idx < streams.size(); ++s_idx)
     {
@@ -227,6 +255,7 @@ RoutingResult route_conveyors(BlueprintLayout &layout, std::vector<StreamLink> &
 
     const int W = grid_w;
     const int H = grid_h;
+    const bool dense_mixed_routes = allow_pipe_over_belt && streams.size() >= 40;
     // cell_occ[W][H][2]: layer 0 = Ground, layer 1 = Bridge
     std::vector<std::vector<std::vector<std::vector<OccSegment>>>> cell_occ(
         W, std::vector<std::vector<std::vector<OccSegment>>>(
@@ -300,14 +329,15 @@ RoutingResult route_conveyors(BlueprintLayout &layout, std::vector<StreamLink> &
         for (const auto &cell : streams[index].fixed_path)
             if (!reserved_paths.emplace(cell, index).second)
                 return {false, {static_cast<int>(index)}, {}};
-    auto blocked = [&](int x, int y, int stream)
+    auto blocked = [&](int x, int y, int stream, bool elevated = false)
     {
         const auto found = reserved_paths.find({x, y});
         const auto &endpoints = stream_endpoints[stream];
         const std::pair<int, int> cell{x, y};
         return facility_cells.count({x, y}) ||
                (found != reserved_paths.end() && found->second != stream) ||
-               (!allow_overpasses && cell != endpoints.start_pt && cell != endpoints.target_pt &&
+               ((!allow_overpasses || (allow_pipe_over_belt && !elevated)) &&
+                cell != endpoints.start_pt && cell != endpoints.target_pt &&
                 all_port_access_cells.count(cell));
     };
 
@@ -372,6 +402,19 @@ RoutingResult route_conveyors(BlueprintLayout &layout, std::vector<StreamLink> &
             return true;
         }
 
+        const auto ground_crossing_cost = [&](int x, int y, int incoming, int outgoing)
+        {
+            const auto &above = cell_occ[x][y][1];
+            if (!dense_mixed_routes || above.empty())
+                return 0;
+            const auto &segment = above.front();
+            if (above.size() == 1 && incoming == outgoing && segment.is_straight &&
+                (incoming < 2) != (segment.dir_in < 2) &&
+                bridge_compatible(s_idx, segment.stream_idx, x, y))
+                return 0;
+            return static_cast<int>((1000.0 + 50.0 * cell_history_penalty[x][y]) * p_k);
+        };
+
         // Every transition advances one tile and costs at least 10.
         auto lower_bound = [&](int x, int y) {
             return ground_step_cost *
@@ -418,7 +461,7 @@ RoutingResult route_conveyors(BlueprintLayout &layout, std::vector<StreamLink> &
             if (x == target_pt.first && y == target_pt.second && layer == 0)
             {
                 int turn_p = (dir != d_to_dst) ? 20 : 0;
-                int total_c = c + turn_p;
+                int total_c = c + turn_p + ground_crossing_cost(x, y, dir, d_to_dst);
                 if (total_c < best_target_cost)
                 {
                     best_target_cost = total_c;
@@ -458,7 +501,8 @@ RoutingResult route_conveyors(BlueprintLayout &layout, std::vector<StreamLink> &
                         occ_cost += 500;
                     }
 
-                    int nc = c + ground_step_cost + turn_cost + h_cost + occ_cost;
+                    int nc = c + ground_step_cost + turn_cost + h_cost + occ_cost +
+                             ground_crossing_cost(x, y, dir, next_d);
                     if (nc < dist[nx * H + ny][next_d])
                     {
                         dist[nx * H + ny][next_d] = nc;
@@ -474,7 +518,7 @@ RoutingResult route_conveyors(BlueprintLayout &layout, std::vector<StreamLink> &
                     int nx = x + dxy[dir][0];
                     int ny = y + dxy[dir][1];
 
-                    if (nx >= 0 && nx < W && ny >= 0 && ny < H && !blocked(nx, ny, s_idx) &&
+                    if (nx >= 0 && nx < W && ny >= 0 && ny < H && !blocked(nx, ny, s_idx, true) &&
                         std::pair<int, int>{nx, ny} != target_pt)
                     {
                         int h_cost = cell_history_penalty[nx][ny];
@@ -503,7 +547,8 @@ RoutingResult route_conveyors(BlueprintLayout &layout, std::vector<StreamLink> &
                             }
                         }
 
-                        int nc = c + bridge_step_cost + h_cost + occ_cost;
+                        int nc = c + bridge_step_cost + h_cost + occ_cost +
+                                 ground_crossing_cost(x, y, dir, dir);
                         if (nc < dist[nx * H + ny][4 + dir])
                         {
                             dist[nx * H + ny][4 + dir] = nc;
@@ -520,11 +565,12 @@ RoutingResult route_conveyors(BlueprintLayout &layout, std::vector<StreamLink> &
                 int nx = x + dxy[dir][0];
                 int ny = y + dxy[dir][1];
 
-                if (nx >= 0 && nx < W && ny >= 0 && ny < H && !blocked(nx, ny, s_idx))
+                if (nx >= 0 && nx < W && ny >= 0 && ny < H && !blocked(nx, ny, s_idx, true))
                 {
                     int h_cost = cell_history_penalty[nx][ny];
 
                     // Choice A: Ramp Down to Ground (Layer 0)
+                    if (!blocked(nx, ny, s_idx))
                     {
                         int occ_cost = 0;
                         const auto &occ0 = cell_occ[nx][ny][0];
@@ -620,11 +666,22 @@ RoutingResult route_conveyors(BlueprintLayout &layout, std::vector<StreamLink> &
     // Initial routing pass with soft congestion (p_0 = 1.0)
     double p_k = 1.0;
     bool all_initial_routed = true;
-    for (size_t s_idx = 0; s_idx < streams.size(); ++s_idx)
+    std::vector<int> order(streams.size());
+    std::iota(order.begin(), order.end(), 0);
+    if (!priority_streams.empty())
+    {
+        const std::set<int> priority(priority_streams.begin(), priority_streams.end());
+        const auto rank = [&](int id)
+        {
+            return std::make_tuple(streams[id].phase != MaterialPhase::Solid, !priority.count(id));
+        };
+        std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return rank(a) < rank(b); });
+    }
+    for (const int s_idx : order)
     {
         if (expired())
             return {};
-        if (!route_stream(static_cast<int>(s_idx), p_k))
+        if (!route_stream(s_idx, p_k))
         {
             all_initial_routed = false;
         }
@@ -634,7 +691,7 @@ RoutingResult route_conveyors(BlueprintLayout &layout, std::vector<StreamLink> &
     std::vector<int> conflicted_stream_indices;
     std::set<std::pair<int, int>> final_conflicted_cells;
 
-    const int max_pf_iters = allow_overpasses ? 12 : 24;
+    const int max_pf_iters = allow_overpasses && !dense_mixed_routes ? 12 : 24;
     for (int iter = 0; iter <= max_pf_iters; ++iter)
     {
         if (expired())
@@ -713,11 +770,9 @@ RoutingResult route_conveyors(BlueprintLayout &layout, std::vector<StreamLink> &
             std::shuffle(cur_conflicted_streams.begin(), cur_conflicted_streams.end(), rng);
         }
 
-        // Synchronous rip-up: remove ALL conflicted streams FIRST
-        for (int s_idx : cur_conflicted_streams)
-        {
-            remove_path_from_occ(s_idx);
-        }
+        if (!dense_mixed_routes)
+            for (int s_idx : cur_conflicted_streams)
+                remove_path_from_occ(s_idx);
 
         // Immediately reroute each conflicted stream one by one
         bool reroute_all = true;
@@ -725,14 +780,89 @@ RoutingResult route_conveyors(BlueprintLayout &layout, std::vector<StreamLink> &
         {
             if (expired())
                 return {};
+            // Keep the other congested routes visible while repairing dense mixed networks.
+            if (dense_mixed_routes)
+                remove_path_from_occ(s_idx);
             if (!route_stream(s_idx, p_k))
             {
+                stream_paths[s_idx].clear();
                 reroute_all = false;
             }
         }
         all_initial_routed =
             reroute_all && std::all_of(stream_paths.begin(), stream_paths.end(),
                                        [](const auto &path) { return !path.empty(); });
+    }
+
+    if (!pf_feasible && allow_pipe_over_belt && !conflicted_stream_indices.empty() &&
+        conflicted_stream_indices.size() <= 12 && !expired())
+    {
+        // Keep the clean routes fixed and try different orders for the small residue.
+        auto repair_order = conflicted_stream_indices;
+        if (repair_order.size() <= 4)
+        {
+            auto focus = final_conflicted_cells;
+            for (const int index : repair_order)
+            {
+                focus.insert(stream_endpoints[index].start_pt);
+                focus.insert(stream_endpoints[index].target_pt);
+            }
+            std::vector<std::pair<int, int>> nearby;
+            for (size_t index = 0; index < stream_paths.size(); ++index)
+                if (!std::binary_search(conflicted_stream_indices.begin(), conflicted_stream_indices.end(), index) &&
+                    streams[index].fixed_path.empty())
+                {
+                    int count = 0;
+                    for (const auto &node : stream_paths[index])
+                        for (const auto &[x, y] : focus)
+                            count += std::abs(node.x - x) + std::abs(node.y - y) <= 2;
+                    if (count > 0)
+                        nearby.emplace_back(-count, static_cast<int>(index));
+                }
+            std::sort(nearby.begin(), nearby.end());
+            for (size_t i = 0; i < std::min<size_t>(4, nearby.size()); ++i)
+                repair_order.push_back(nearby[i].second);
+        }
+        std::stable_sort(repair_order.begin(), repair_order.end(), [&](int a, int b)
+                         { return stream_paths[a].size() > stream_paths[b].size(); });
+        std::map<int, std::vector<PathNode>> original;
+        for (const int index : repair_order)
+            original.emplace(index, stream_paths[index]);
+        const auto clear = [&]
+        {
+            for (const int index : repair_order)
+            {
+                remove_path_from_occ(index);
+                stream_paths[index].clear();
+            }
+        };
+        constexpr double repair_penalty = 2000.0;
+        for (size_t attempt = 0; attempt < std::min<size_t>(6, repair_order.size()) && !expired(); ++attempt)
+        {
+            clear();
+            pf_feasible = std::all_of(repair_order.begin(), repair_order.end(), [&](int index)
+            {
+                return route_stream(index, repair_penalty) &&
+                       std::none_of(stream_paths[index].begin(), stream_paths[index].end(),
+                                    [&](const auto &node) { return is_conflicted(node.x, node.y); });
+            });
+            if (pf_feasible)
+            {
+                conflicted_stream_indices.clear();
+                final_conflicted_cells.clear();
+                break;
+            }
+            std::rotate(repair_order.begin(), repair_order.begin() + 1, repair_order.end());
+        }
+        if (!pf_feasible)
+        {
+            clear();
+            for (auto &[index, path] : original)
+            {
+                stream_paths[index] = std::move(path);
+                add_path_to_occ(index);
+            }
+        }
     }
 
     if (expired())

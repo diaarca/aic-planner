@@ -49,6 +49,13 @@ void command_line()
     check(crop.target_kind == TargetKind::Plant && crop.target == "sandleaf" &&
               crop.blueprints_only && crop.no_layouts,
           "Plant helper must select a blueprint target without starting regional optimization");
+    const auto displays = parse({"--show-recipe-graph", "--show-production-network",
+                                 "--show-blueprints", "data/test"});
+    check(displays.show_recipe_graph && displays.show_production_network &&
+              displays.show_blueprints && !displays.blueprints_only,
+          "Display options can be combined during regional planning");
+    rejects([&] { parse({"--validate", "--show-recipe-graph", "data/test"}); },
+            "require planning");
     check(parse({"--validate", "--product", "ferrium_part", "data/test"}).command ==
               Command::Validate,
           "Product selection remains available during validation");
@@ -793,6 +800,10 @@ void regional_model()
         "Fractional resource consumption must bound output to two units; retain fractional price");
     check(solver.solve() && std::abs(solver.objective_value() - 1) < 1e-9,
           "Repeated solving must start from a fresh model");
+    products[0].coproduct_per_unit["residue"] = 20;
+    check(solver.solve() && std::abs(solver.objective_value() - 0.5) < 1e-9,
+          "Stockpiled coproducts must constrain production over the inventory horizon");
+    products[0].coproduct_per_unit.clear();
     // A zero-slot area must force factory and production counts to zero.
     areas[0].static_depots.clear();
     areas[0].pac_depot_width = 0;
@@ -970,6 +981,28 @@ void blueprint(const Dataset &fixture)
 
 void wuling(const std::filesystem::path &root)
 {
+    const auto reference = Dataset::load(root / "data/wuling");
+    const RecipeGraph reference_graph(reference.facilities, reference.region.resources, true,
+                                      &reference.areas.front());
+    const auto battery_plan = reference_graph.plan_target("sc_wuling_battery", {}, false, true);
+    check(battery_plan.target_rate * 60 == 6 && battery_plan.coproduct_loader &&
+              battery_plan.coproduct_rates.at("item_copper_nugget") > 0,
+          "Full-rate SC Wuling Battery planning can send its surplus Cuprium to the Depot");
+    const auto pyrrolite = reference_graph.plan_target("item_copper_enr2_cmpt", {}, false, true);
+    const auto &unloader = reference_graph.facility("unloader");
+    const auto &loader = reference_graph.facility("loader_1");
+    auto pyrrolite_network = build_factory_network(
+        pyrrolite, "item_copper_enr2_cmpt", reference_graph.facility("protocol_stash"), unloader);
+    const int handoff_loader = static_cast<int>(pyrrolite_network.entities.size());
+    check(transfer_depot_intermediate(pyrrolite_network, loader, unloader),
+          "A mixed production network can use the Depot for an internal handoff");
+    const auto &received = pyrrolite_network.streams.back();
+    check(pyrrolite_network.entities[handoff_loader].type == "loader_1" &&
+              pyrrolite_network.entities[received.src_entity].is_unloader &&
+              pyrrolite_network.entities[handoff_loader].input_rates.at(received.item) ==
+                  received.rate,
+          "A Depot handoff must return exactly the unloaded intermediate flow");
+
     BlueprintLayout crossing;
     const auto terminal = [](int x, int y, bool input, TransportMedium type, int dx, int dy)
     {
@@ -1017,6 +1050,18 @@ void wuling(const std::filesystem::path &root)
               std::count(layout.path_phases.begin(), layout.path_phases.end(),
                          MaterialPhase::Liquid) == 2,
           "Wuling layout must include both physical liquid routes");
+    check(std::any_of(layout.entities.begin(), layout.entities.end(), [](const auto &entity)
+                      { return entity.type == "power_diffuser_2" && entity.code == "XP"; }) &&
+              std::all_of(layout.entities.begin(), layout.entities.end(), [](const auto &entity)
+                          {
+                              return entity.type != "power_diffuser_1" &&
+                                     entity.code == uppercase_facility_code(entity.code);
+                          }),
+          "Wuling uses Xiranite Pylons and uppercase facility codes");
+    BlueprintLayout reused;
+    check(solver.solve(copper, reused, true) && reused.fixed_area == area.name &&
+              reused.area_origin == layout.area_origin && reused.path_phases == layout.path_phases,
+          "A cached Wuling route must keep its source geometry and transport media");
     const auto pump = std::find_if(layout.entities.begin(), layout.entities.end(),
                                    [](const auto &entity) { return entity.type == "pump_1"; });
     check(pump != layout.entities.end() && pump->x + layout.area_origin.first == 1 &&
