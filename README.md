@@ -98,15 +98,15 @@ Use `--blueprints-only` to print the factory blueprints and skip regional optimi
 
 `--validate` checks inputs and material balances without running placement. Invalid datasets and unsupported explicitly selected recipe chains fail validation. With automatic recipes, unsupported targets are reported and counted. Ordinary planning skips unsupported targets and fails if no blueprint can be generated or the regional solve fails. Use `--blueprints-only` to require successful placement and routing for every requested target.
 
-Valley IV defaults to row expansion and standalone crop loops that supply factories through the regional depot. You can select the placement algorithm and plant supply mode independently there. Wuling uses CP-SAT with embedded plant loops and preserves each area's fixed logistics.
+Valley IV defaults to row expansion. Wuling defaults to grouped CP-SAT and preserves each area's fixed logistics. Both regions default to standalone crop loops that supply factories through the regional Depot.
 
 - `--blueprint-algorithm row-expansion` packs dependency levels with minimal spacing and adds vertical room for belts and pylons before widening. It can retry unused ports and use routing conflicts to choose which gaps to expand.
 - `--blueprint-algorithm cp-sat` starts with the general CP-SAT placement search. `--blueprint-algorithm cp-sat-grouped` first searches with facilities grouped by dependency level to reduce the search space. It falls back to the general search when needed.
-- `--depot-plants` selects standalone crop supply explicitly. `--embedded-plants` puts plant loops inside the factories that consume them. To restore the former default, combine `--blueprint-algorithm cp-sat-grouped --embedded-plants`.
+- `--depot-plants` selects standalone crop supply explicitly. `--embedded-plants` puts plant loops inside the factories that consume them.
 
 After routing, the planner closes gaps by removing rows or columns that only carry straight belt crossings. `--compact-seconds` gives the planner extra time to improve the first feasible layout. CP-SAT prioritizes footprint area and then belt length. Row expansion prioritizes width along the depot edge, then area and belt length. The regional solver uses the selected dimensions.
 
-During a run, products with matching facility geometry and conveyor connections share a routed layout. Each product keeps its own recipes, item labels, throughput, and startup stock.
+During a run, products with matching facility geometry and transport connections can share a routed layout. Each product keeps its own recipes, item labels, throughput, and startup stock. Wuling can also reuse that geometry across areas when it fits their conduit outlets and Depot Bus. The regional optimizer compares the primary recipe plan and any routed resource alternatives.
 
 Use `--blueprint-size WIDTHxHEIGHT` to set a maximum search box from the start of placement. Conveyors and pylons must also fit inside it. The limit applies to every requested blueprint, and a smaller box can make routing harder.
 
@@ -177,7 +177,7 @@ Each generated blueprint runs its final production facility at **100% utilizatio
 
 ### Supply plants through the depot
 
-With depot plant supply, the regional solver places enough standalone loops to cover the full-speed demand of every installed consumer. It counts the loops' footprint and power while allowing them to occupy areas without depot frontage. The `Depot Plant Supply` report shows loop counts, demand, and capacity. This mode models a shared depot across the region.
+With depot plant supply, the regional solver places enough standalone loops to cover the full-speed demand of every installed consumer. It counts the loops' footprint and power. Valley IV crop loops can occupy areas without depot frontage. Wuling crop loops load into a local Depot Bus and hydroponic crops need a local water connection. The `Depot Plant Supply` report shows loop counts, demand, and capacity across the shared regional Depot.
 
 ```sh
 ./build/bin/aic_planner --product hc_valley_battery --no-layouts data/valley_iv

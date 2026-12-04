@@ -66,6 +66,8 @@ int main(int argc, char *argv[])
                 throw std::invalid_argument("Unknown plant/seed loop; use --list-seed-loops");
             Product target;
             target.name = options.target;
+            target.internal_supply_only = wuling && options.target_kind == TargetKind::Plant &&
+                                          options.depot_plants.value_or(true);
             data.products = {target};
         }
         if (options.command == Command::ListProducts)
@@ -94,6 +96,7 @@ int main(int argc, char *argv[])
         }
         if (options.command == Command::Validate)
         {
+            const bool depot_plants = options.depot_plants.value_or(true);
             const auto validate_plan = [&](const auto &validate, const Product &product,
                                            const Area *area, std::set<std::string> active) -> void
             {
@@ -103,18 +106,20 @@ int main(int argc, char *argv[])
                                             data.automatic_recipes, area);
                 const auto inputs = product.rebuilding ? std::set<std::string>{}
                                                        : candidate.depot_inputs_for(product.name);
+                ProductionPlan plan;
                 try
                 {
-                    candidate.validate_target(product.name);
-                    return;
+                    plan = candidate.plan_target(product.name, {}, depot_plants);
                 }
                 catch (const std::invalid_argument &)
                 {
                     if (inputs.empty())
                         throw;
+                    plan = candidate.plan_target(product.name, {}, depot_plants, false, inputs);
                 }
-                const auto plan = candidate.plan_target(product.name, {}, false, false, inputs);
-                for (const auto &item : plan.depot_intermediates)
+                auto suppliers = plan.depot_intermediates;
+                suppliers.insert(plan.depot_plants.begin(), plan.depot_plants.end());
+                for (const auto &item : suppliers)
                 {
                     Product supplier;
                     supplier.name = item;
@@ -176,19 +181,18 @@ int main(int argc, char *argv[])
         blueprint_options.blueprint_size = options.blueprint_size;
         blueprint_options.show_recipe_graph = options.show_recipe_graph;
         blueprint_options.show_production_network = options.show_production_network;
-        blueprint_options.depot_plants = options.depot_plants.value_or(!wuling);
+        blueprint_options.depot_plants = options.depot_plants.value_or(true);
         blueprint_options.algorithm = options.blueprint_algorithm.value_or(
             wuling ? BlueprintAlgorithm::CpSatGrouped : BlueprintAlgorithm::RowExpansion);
-        if (wuling && (blueprint_options.depot_plants ||
-                       blueprint_options.algorithm == BlueprintAlgorithm::RowExpansion))
-            throw std::invalid_argument(
-                "Wuling requires CP-SAT placement and embedded plant loops");
+        if (wuling && blueprint_options.algorithm == BlueprintAlgorithm::RowExpansion)
+            throw std::invalid_argument("Wuling requires CP-SAT placement");
         std::vector<std::unique_ptr<BlueprintSolver>> blueprint_solvers;
         for (const auto *area : area_contexts)
         {
             blueprint_options.local_area = area;
             blueprint_solvers.push_back(std::make_unique<BlueprintSolver>(
-                data.facilities, data.region.resources, data.areas, blueprint_options));
+                data.facilities, data.region.resources, data.areas, blueprint_options,
+                blueprint_solvers.empty() ? nullptr : blueprint_solvers.front().get()));
         }
         if (!options.enkad_directory.empty())
             std::filesystem::create_directories(options.enkad_directory);
@@ -208,24 +212,8 @@ int main(int argc, char *argv[])
         const auto generate = [&](const Product &target, bool reuse_only)
         {
             bool target_exported = false;
-            for (size_t index = 0; index < blueprint_solvers.size(); ++index)
+            const auto save = [&](Product product, BlueprintLayout layout)
             {
-                auto product = target;
-                if (const auto *area = area_contexts[index])
-                    product.candidate_area = area->name;
-                BlueprintLayout layout;
-                try
-                {
-                    if (!blueprint_solvers[index]->solve(product, layout, reuse_only))
-                        continue;
-                }
-                catch (const std::invalid_argument &error)
-                {
-                    if (!reuse_only)
-                        log(LogLevel::Warning, "Skipping ", product.layout_key(), ": ",
-                            error.what());
-                    continue;
-                }
                 const bool new_target = generated.insert(target.layout_key()).second;
                 if (inspect_blueprints)
                 {
@@ -261,6 +249,29 @@ int main(int argc, char *argv[])
                     }
                 layouts.emplace(product.layout_key(), std::move(layout));
                 producible_products.push_back(std::move(product));
+            };
+            for (size_t index = 0; index < blueprint_solvers.size(); ++index)
+            {
+                auto product = target;
+                if (const auto *area = area_contexts[index])
+                    product.candidate_area = area->name;
+                BlueprintLayout layout;
+                try
+                {
+                    if (!blueprint_solvers[index]->solve(product, layout, reuse_only))
+                        continue;
+                }
+                catch (const std::invalid_argument &error)
+                {
+                    if (!reuse_only)
+                        log(LogLevel::Warning, "Skipping ", product.layout_key(), ": ",
+                            error.what());
+                    continue;
+                }
+                save(product, std::move(layout));
+                if (wuling && !reuse_only)
+                    for (auto &[candidate, alternative] : blueprint_solvers[index]->solve_alternatives(product))
+                        save(std::move(candidate), std::move(alternative));
             }
         };
         for (const auto &target : data.products)
@@ -297,7 +308,7 @@ int main(int argc, char *argv[])
                     generate(supplier, false);
                     if (!generated.count(supplier.layout_key()))
                     {
-                        if (plant_loop)
+                        if (plant_loop && !wuling)
                             throw std::runtime_error(
                                 "Could not generate the required depot plant loop for " + item);
                         log(LogLevel::Warning, "Could not generate a Depot supplier for ", item);

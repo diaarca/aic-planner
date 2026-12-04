@@ -133,7 +133,7 @@ ProductionPlan RecipeGraph::plan_target(const std::string &target,
                                          const std::set<const Recipe *> &excluded_final,
                                          bool depot_plants, bool prefer_simple_network,
                                          const std::set<std::string> &depot_intermediates,
-                                         int final_instances) const
+                                         int final_instances, const Recipe *excluded_recipe) const
 {
     using namespace operations_research;
     using Choice = std::pair<const Facility *, const Recipe *>;
@@ -200,6 +200,8 @@ ProductionPlan RecipeGraph::plan_target(const std::string &target,
                                         "': select one recipe in region.json");
         for (const auto &[machine, recipe] : found->second)
         {
+            if (recipe == excluded_recipe)
+                continue;
             if (standalone && ((item == standalone->seed && recipe != standalone->picker) ||
                                (item == standalone->flower && recipe != standalone->planter)))
                 continue;
@@ -655,6 +657,12 @@ ProductionPlan RecipeGraph::plan_target(const std::string &target,
             step.cycles_per_second, " cycles/s",
             step.seed_loop.empty() ? "" : " [closed seed loop: " + step.seed_loop + "]");
     return plan;
+}
+
+bool RecipeGraph::has_alternative(const Recipe &recipe) const
+{
+    return std::any_of(recipe.products.begin(), recipe.products.end(), [&](const auto &output)
+                       { return recipes_.at(output.item).size() > 1; });
 }
 
 void RecipeGraph::validate_target(const std::string &target) const

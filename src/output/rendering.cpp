@@ -591,6 +591,8 @@ void Solver::display_solution()
             std::cout << products_[p].name;
             if (products_[p].rebuilding)
                 std::cout << " [rebuilding delivery]";
+            if (products_[p].recipe_variant > 0)
+                std::cout << " [recipe " << products_[p].recipe_variant + 1 << ']';
             if (!products_[p].candidate_area.empty())
                 std::cout << " (" << products_[p].candidate_area << ')';
             std::cout << ": " << produced << " units [" << total_factories << " factories]";
@@ -607,11 +609,12 @@ void Solver::display_solution()
         int64_t copies = 0;
         for (const auto &count : factories_in_area_[p])
             copies += SolutionIntegerValue(response_, count);
+        if (copies == 0)
+            continue;
         for (const auto &[crop, rate] : products_[p].depot_plant_rates)
             crop_demand[crop] += copies * rate;
-        if (copies > 0)
-            for (const auto &[item, rate] : products_[p].depot_intermediate_rates)
-                intermediate_demand[item] += copies * rate;
+        for (const auto &[item, rate] : products_[p].depot_intermediate_rates)
+            intermediate_demand[item] += copies * rate;
     }
     if (!crop_demand.empty())
     {

@@ -77,7 +77,9 @@ class RecipeGraph
                                bool depot_plants = false,
                                bool prefer_simple_network = false,
                                const std::set<std::string> &depot_intermediates = {},
-                               int final_instances = 1) const;
+                               int final_instances = 1,
+                               const Recipe *excluded_recipe = nullptr) const;
+    bool has_alternative(const Recipe &recipe) const;
     void validate_target(const std::string &item) const;
 
   private:

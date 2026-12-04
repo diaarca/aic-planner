@@ -16,7 +16,8 @@ std::string cli_usage()
            "[--compact-seconds seconds] "
            "[--export-enkad directory] [--seed-loop seed] "
            "[--plant-loop plant] [--list-seed-loops] <data_folder>\n"
-           "Blueprint defaults are --blueprint-algorithm row-expansion and --depot-plants.\n";
+           "Valley IV defaults to --blueprint-algorithm row-expansion and --depot-plants.\n"
+           "Wuling defaults to --blueprint-algorithm cp-sat-grouped and --depot-plants.\n";
 }
 
 CliOptions parse_cli(int argc, const char *const argv[])

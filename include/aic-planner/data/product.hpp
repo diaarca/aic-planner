@@ -26,10 +26,13 @@ struct Product
     std::map<std::string, double> depot_intermediate_rates;
     bool internal_supply_only = false;
     std::map<std::string, double> coproduct_per_unit;
+    int recipe_variant = 0;
 
     std::string layout_key() const
     {
-        const auto target = rebuilding ? "rebuilding/" + name : name;
+        auto target = rebuilding ? "rebuilding/" + name : name;
+        if (recipe_variant > 0)
+            target += "-recipe-" + std::to_string(recipe_variant + 1);
         return candidate_area.empty() ? target : candidate_area + "/" + target;
     }
 

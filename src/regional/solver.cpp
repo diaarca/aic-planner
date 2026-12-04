@@ -423,25 +423,22 @@ void Solver::declare_production_constraints()
 
     for (const auto &[crop, demand] : crop_demand)
     {
-        const auto &crop_name = crop;
-        const auto supplier = std::find_if(products_.begin(), products_.end(),
-                                           [&](const Product &product) {
-                                               return !product.rebuilding && product.name == crop_name;
-                                           });
-        if (supplier == products_.end())
+        LinearExpr surplus = -demand;
+        int64_t max_capacity = 0;
+        for (size_t p = 0; p < products_.size(); ++p)
         {
-            cp_model_.AddEquality(demand, 0);
-            continue;
+            const auto &supplier = products_[p];
+            if (supplier.rebuilding || supplier.name != crop)
+                continue;
+            const auto capacity = static_cast<int64_t>(std::floor(
+                product_layouts_.at(supplier.layout_key()).output_per_minute * rate_scale + 1e-7));
+            if (capacity <= 0)
+                throw std::invalid_argument("Invalid depot plant output rate for " + crop);
+            max_capacity = std::max(max_capacity, capacity);
+            surplus += LinearExpr::Sum(factories_in_area_[p]) * capacity -
+                       LinearExpr::Term(qty_produced_[p], rate_scale);
         }
-        const size_t p = supplier - products_.begin();
-        const auto capacity = static_cast<int64_t>(std::floor(
-            product_layouts_.at(supplier->layout_key()).output_per_minute * rate_scale + 1e-7));
-        if (capacity <= 0)
-            throw std::invalid_argument("Invalid depot plant output rate for " + crop);
-        auto surplus = LinearExpr::Term(qty_produced_[p], -rate_scale) - demand;
-        for (const auto &copies : factories_in_area_[p])
-            surplus += LinearExpr::Term(copies, capacity);
-        cp_model_.AddLinearConstraint(surplus, Domain(0, capacity - 1));
+        cp_model_.AddLinearConstraint(surplus, Domain(0, std::max<int64_t>(0, max_capacity - 1)));
     }
 }
 

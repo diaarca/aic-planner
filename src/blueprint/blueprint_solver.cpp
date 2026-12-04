@@ -35,7 +35,8 @@ struct LayoutSignature
 
 LayoutSignature layout_signature(const FactoryNetwork &network, const ProductionPlan &plan,
                                  int grid_width, int grid_height, bool complex,
-                                 bool standalone_plant)
+                                 bool standalone_plant, bool anchored, const Facility *pylon,
+                                 bool allow_overpasses)
 {
     using nlohmann::json;
     const auto &entities = network.entities;
@@ -101,9 +102,12 @@ LayoutSignature layout_signature(const FactoryNetwork &network, const Production
                             loop_id,
                             canonical_id(entity.loop_partner), canonical_id(entity.loop_harvest),
                             port_geometry(entity.inputs), port_geometry(entity.outputs),
-                            entity.site ? json::array({entity.site->x, entity.site->y,
-                                                      entity.site->rotation})
-                                        : json()});
+                            entity.site != nullptr,
+                            entity.climate ? json::array({entity.climate->environment,
+                                                          entity.climate->range_x,
+                                                          entity.climate->range_y,
+                                                          canonical_id(entity.climate_provider)})
+                                           : json()});
     }
 
     std::map<std::pair<int, int>, int> stream_by_port;
@@ -119,10 +123,90 @@ LayoutSignature layout_signature(const FactoryNetwork &network, const Production
                          stream.phase, stream.fixed_ports});
     }
     signature.key =
-        json::array({grid_width, grid_height, complex, standalone_plant,
+        json::array({anchored ? 0 : grid_width, anchored ? 0 : grid_height, complex,
+                     standalone_plant, anchored, plan.area != nullptr,
+                     allow_overpasses, plan.area && plan.area->allow_pipe_over_belt,
+                     pylon ? pylon->name : std::string{},
                      canonical_id(network.root_entity_id), network.unloader_width, machines, links})
             .dump();
     return signature;
+}
+
+std::optional<std::pair<int, int>> bind_layout(const BlueprintLayout &layout,
+                                              const FactoryNetwork &network,
+                                              const Area &area, int loader_width,
+                                              int grid_width, int grid_height)
+{
+    using Cell = std::pair<int, int>;
+    using Attachment = std::tuple<int, int, int>;
+    const auto unloaders = depot_attachments(area, network.unloader_width);
+    const auto loaders = loader_width ? depot_attachments(area, loader_width)
+                                     : std::vector<Attachment>{};
+    const auto attachment = [&](const FactoryEntity &entity)
+        -> const std::vector<Attachment> *
+    {
+        if (entity.is_unloader)
+            return &unloaders;
+        return entity.type == "loader_1" ? &loaders : nullptr;
+    };
+    std::vector<Cell> origins;
+    for (const auto &entity : network.entities)
+        if (const auto *site = entity.site)
+        {
+            const auto &placed = layout.entities[entity.id];
+            origins.emplace_back(site->x - placed.x, site->y - placed.y);
+            break;
+        }
+    if (origins.empty())
+        for (const auto &entity : network.entities)
+            if (const auto *points = attachment(entity))
+            {
+                const auto &placed = layout.entities[entity.id];
+                for (const auto &[x, y, rotation] : *points)
+                    if ((rotation * 90 + entity.base_rotation) % 360 == placed.rotation)
+                        origins.emplace_back(x - placed.x, y - placed.y);
+                break;
+            }
+    origins.insert(origins.begin(), layout.area_origin);
+
+    auto obstacles = area.depot_bus;
+    if (area.rebuilding_port)
+        obstacles.push_back(*area.rebuilding_port);
+    for (const auto &origin : origins)
+    {
+        const int dx = origin.first, dy = origin.second;
+        if (dx < 0 || dy < 0 || dx + layout.bounding_width > grid_width ||
+            dy + layout.bounding_height > grid_height)
+            continue;
+        const auto connected = [&](const FactoryEntity &entity)
+        {
+            const auto &placed = layout.entities[entity.id];
+            const int x = dx + placed.x, y = dy + placed.y;
+            const int rotation = (placed.rotation - entity.base_rotation + 360) % 360 / 90;
+            if (const auto *site = entity.site)
+                return site->x == x && site->y == y && site->rotation == 90 * rotation;
+            const auto *points = attachment(entity);
+            return !points || std::find(points->begin(), points->end(), Attachment{x, y, rotation}) !=
+                                  points->end();
+        };
+        if (!std::all_of(network.entities.begin(), network.entities.end(), connected))
+            continue;
+        const bool blocked = std::any_of(obstacles.begin(), obstacles.end(), [&](const auto &piece)
+        {
+            for (const auto &entity : layout.entities)
+                if (dx + entity.x < piece.x + piece.width && piece.x < dx + entity.x + entity.width &&
+                    dy + entity.y < piece.y + piece.height && piece.y < dy + entity.y + entity.height)
+                    return true;
+            for (const auto &[cell, directions] : layout.conveyor_cells)
+                if (dx + cell.first >= piece.x && dx + cell.first < piece.x + piece.width &&
+                    dy + cell.second >= piece.y && dy + cell.second < piece.y + piece.height)
+                    return true;
+            return false;
+        });
+        if (!blocked)
+            return Cell{dx, dy};
+    }
+    return std::nullopt;
 }
 
 void set_entity_labels(PlacedBlueprintEntity &placed, const FactoryEntity &entity)
@@ -282,9 +366,12 @@ std::map<int, std::vector<int>> dependency_columns(const FactoryNetwork &network
 
 BlueprintSolver::BlueprintSolver(const std::vector<Facility> &facilities,
                                  const std::vector<Mineral> &minerals,
-                                 const std::vector<Area> &areas, BlueprintOptions options)
+                                 const std::vector<Area> &areas, BlueprintOptions options,
+                                 const BlueprintSolver *share_cache_with)
     : graph_(facilities, minerals, options.automatic_recipes, options.local_area),
-      options_(options), areas_(areas)
+      options_(options), areas_(areas),
+      routed_layouts_(share_cache_with ? share_cache_with->routed_layouts_
+                                      : std::make_shared<LayoutCache>())
 {
     if (!std::isfinite(options.placement_seconds) || options.placement_seconds < 0 ||
         !std::isfinite(options.compact_seconds) || options.compact_seconds < 0 ||
@@ -339,6 +426,7 @@ PlacedBlueprintEntity BlueprintSolver::place_entity(const FactoryEntity &entity,
 
 bool BlueprintSolver::solve(Product &product, BlueprintLayout &layout, bool reuse_only)
 {
+    last_plan_.reset();
     if (!options_.local_area)
         return solve_plan(product, layout, graph_.plan_target(product.name, {}, options_.depot_plants),
                           reuse_only);
@@ -354,7 +442,7 @@ bool BlueprintSolver::solve(Product &product, BlueprintLayout &layout, bool reus
         prepared_alternative = true;
         try
         {
-            alternative = graph_.plan_target(product.name, {}, false, true);
+            alternative = graph_.plan_target(product.name, {}, options_.depot_plants, true);
         }
         catch (const std::invalid_argument &error)
         {
@@ -395,7 +483,8 @@ bool BlueprintSolver::solve(Product &product, BlueprintLayout &layout, bool reus
                 for (int attempt = 0; attempt < 3; ++attempt)
                     try
                     {
-                        const auto split = graph_.plan_target(product.name, excluded_split, false,
+                        const auto split = graph_.plan_target(product.name, excluded_split,
+                                                              options_.depot_plants,
                                                               false, depot_inputs, final_instances);
                         if (route(split))
                             return true;
@@ -417,7 +506,7 @@ bool BlueprintSolver::solve(Product &product, BlueprintLayout &layout, bool reus
         ProductionPlan plan;
         try
         {
-            plan = graph_.plan_target(product.name, excluded);
+            plan = graph_.plan_target(product.name, excluded, options_.depot_plants);
         }
         catch (const std::invalid_argument &error)
         {
@@ -461,17 +550,74 @@ bool BlueprintSolver::solve(Product &product, BlueprintLayout &layout, bool reus
     return false;
 }
 
+std::vector<std::pair<Product, BlueprintLayout>>
+BlueprintSolver::solve_alternatives(const Product &product)
+{
+    std::vector<std::pair<Product, BlueprintLayout>> alternatives;
+    if (!last_plan_ || !options_.local_area || !options_.automatic_recipes ||
+        product.rebuilding || product.internal_supply_only)
+        return alternatives;
+    const auto base = *last_plan_;
+    if (!base.final_recipe)
+        return alternatives;
+    std::vector<const Recipe *> choices{base.final_recipe};
+    for (const auto &step : base.steps)
+        if (step.recipe != base.final_recipe && graph_.has_alternative(*step.recipe) &&
+            std::find(choices.begin(), choices.end(), step.recipe) == choices.end())
+            choices.push_back(step.recipe);
+    const auto rates = [](const auto &values)
+    {
+        std::map<std::string, long long> rounded;
+        for (const auto &[item, rate] : values)
+            rounded[item] = std::llround(rate * 1000000);
+        return rounded;
+    };
+    const auto material_bill = [&](const ProductionPlan &plan)
+    {
+        return std::make_tuple(rates(plan.external_rates), rates(plan.coproduct_rates),
+                               std::llround(plan.target_rate * 1000000));
+    };
+    std::set<decltype(material_bill(base))> tried{material_bill(base)};
+    constexpr int max_balance_probes = 6, max_routing_probes = 2;
+    int probes = 0, routes = 0;
+    for (const auto *recipe : choices)
+    {
+        if (++probes > max_balance_probes || routes == max_routing_probes)
+            break;
+        if (!graph_.has_alternative(*recipe))
+            continue;
+        try
+        {
+            const auto plan = graph_.plan_target(product.name, {}, options_.depot_plants,
+                                                 base.compact_pipe_distribution,
+                                                 base.depot_intermediates, 1, recipe);
+            if (!tried.insert(material_bill(plan)).second)
+                continue;
+            ++routes;
+            auto candidate = product;
+            candidate.recipe_variant = alternatives.size() + 1;
+            BlueprintLayout layout;
+            if (solve_plan(candidate, layout, plan))
+                alternatives.emplace_back(std::move(candidate), std::move(layout));
+        }
+        catch (const std::invalid_argument &error)
+        {
+            log(LogLevel::Debug, product.layout_key(), ": recipe alternative unavailable: ", error.what());
+        }
+    }
+    return alternatives;
+}
+
 bool BlueprintSolver::solve_plan(Product &product, BlueprintLayout &layout,
                                  const ProductionPlan &plan, bool reuse_only)
 {
     layout = BlueprintLayout{};
     status_ = BlueprintStatus::Infeasible;
     const auto &blueprint_name = product.name;
+    if (product.internal_supply_only && plan.area && plan.area->depot_bus.empty())
+        throw std::invalid_argument("No Depot Bus configured for a supplier in " + plan.area->name);
     if (!reuse_only && options_.show_recipe_graph)
         plan.print(std::cout, product.layout_key());
-    layout.output_per_minute = plan.target_rate * 60;
-    layout.startup_items = plan.startup_items;
-    layout.startup_stock = plan.startup_stock;
     product.production_time = 1.0 / plan.target_rate;
     product.mineral_consumption.clear();
     product.depot_plant_rates.clear();
@@ -522,7 +668,8 @@ bool BlueprintSolver::solve_plan(Product &product, BlueprintLayout &layout,
          std::any_of(entities.begin(), entities.end(),
                      [](const FactoryEntity &entity) { return entity.site; }));
     const bool standalone_plant =
-        module_pylons.size() == 1 && plan.steps.size() == 3 && plan.external_rates.empty() &&
+        !use_depot_loader && !delivery && module_pylons.size() == 1 && plan.steps.size() == 3 &&
+        plan.external_rates.empty() &&
         entities[entities[module_pylons.begin()->first].loop_harvest].item_produced == product.name;
     // Determine grid bounds from area
     int grid_w = 30;
@@ -552,6 +699,9 @@ bool BlueprintSolver::solve_plan(Product &product, BlueprintLayout &layout,
 
     auto finish = [&]
     {
+        layout.output_per_minute = plan.target_rate * 60;
+        layout.startup_items = plan.startup_items;
+        layout.startup_stock = plan.startup_stock;
         layout.coproducts_per_minute.clear();
         for (const auto &[item, rate] : plan.coproduct_rates)
             layout.coproducts_per_minute[item] = rate * 60;
@@ -578,23 +728,46 @@ bool BlueprintSolver::solve_plan(Product &product, BlueprintLayout &layout,
         if (electric_pylon_ && layout.entities.size() > entities.size())
             product.factory_facilities[electric_pylon_->name] +=
                 layout.entities.size() - entities.size();
+        if (plan.area)
+            last_plan_ = plan;
         status_ = BlueprintStatus::Success;
         return true;
     };
-    const bool cacheable = !network.delivery && !plan.disperser && !plan.projector;
+    const bool cacheable = !network.delivery && !plan.projector;
     auto signature = cacheable ? layout_signature(network, plan, grid_w, grid_h, complex_network,
-                                                   standalone_plant)
+                                                   standalone_plant, anchored, electric_pylon_,
+                                                   options_.allow_overpasses)
                                : LayoutSignature{};
-    if (const auto found = routed_layouts_.find(signature.key);
-        cacheable && found != routed_layouts_.end())
+    const auto found = routed_layouts_->find(signature.key);
+    const auto try_reuse = [&](const RoutedLayout &cached)
     {
-        const auto &cached = found->second;
-        log(LogLevel::Info, blueprint_name, ": reusing routed layout from ",
-            cached.layout.product_name);
         layout = cached.layout;
+        if (options_.blueprint_size && (layout.bounding_width > options_.blueprint_size->first ||
+                                       layout.bounding_height > options_.blueprint_size->second))
+            return false;
         for (size_t i = 0; i < signature.entity_order.size(); ++i)
             layout.entities[signature.entity_order[i]] =
                 cached.layout.entities[cached.entity_order[i]];
+        if (anchored)
+        {
+            const auto loader = std::find_if(entities.begin(), entities.end(), [](const auto &entity)
+                                             { return entity.type == "loader_1"; });
+            const int loader_width = loader == entities.end() ? 0 : loader->base_w;
+            const auto origin = bind_layout(layout, network, *plan.area, loader_width, grid_w, grid_h);
+            if (!origin)
+                return false;
+            for (auto *rectangles : {&layout.needed_climates, &layout.emitted_climates})
+                for (auto &rectangle : *rectangles)
+                {
+                    rectangle.x += origin->first - layout.area_origin.first;
+                    rectangle.y += origin->second - layout.area_origin.second;
+                }
+            layout.fixed_area = plan.area->name;
+            layout.area_origin = *origin;
+        }
+        log(LogLevel::Info, product.layout_key(), ": reusing routed layout from ",
+            cached.layout.fixed_area.empty() ? "" : cached.layout.fixed_area + "/",
+            cached.layout.product_name);
         for (size_t i = 0; i < signature.stream_order.size(); ++i)
         {
             const int destination = signature.stream_order[i], source = cached.stream_order[i];
@@ -602,24 +775,24 @@ bool BlueprintSolver::solve_plan(Product &product, BlueprintLayout &layout,
             layout.path_phases[destination] = cached.layout.path_phases[source];
         }
         layout.product_name = blueprint_name;
-        layout.output_per_minute = plan.target_rate * 60;
-        layout.startup_items = plan.startup_items;
-        layout.startup_stock = plan.startup_stock;
         relabel_layout(layout, network);
         return finish();
-    }
+    };
+    if (cacheable && found != routed_layouts_->end() &&
+        std::any_of(found->second.begin(), found->second.end(), try_reuse))
+        return true;
     if (reuse_only)
         return false;
 
+    layout = BlueprintLayout{};
     const PlacementProblem problem{
         blueprint_name, plan, module_pylons, grid_w, grid_h, complex_network, standalone_plant,
         anchored};
     if (!generate_layout(problem, network, layout))
         return false;
     if (cacheable)
-        routed_layouts_.emplace(std::move(signature.key),
-                                RoutedLayout{layout, std::move(signature.entity_order),
-                                             std::move(signature.stream_order)});
+        (*routed_layouts_)[std::move(signature.key)].push_back(
+            {layout, std::move(signature.entity_order), std::move(signature.stream_order)});
     return finish();
 }
 

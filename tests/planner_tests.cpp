@@ -1127,6 +1127,60 @@ void wuling(const std::filesystem::path &root)
     check(solver.solve(copper, reused, true) && reused.fixed_area == area.name &&
               reused.area_origin == layout.area_origin && reused.path_phases == layout.path_phases,
           "A cached Wuling route must keep its source geometry and transport media");
+    auto shifted = area;
+    shifted.name = "shifted";
+    shifted.pac_width += 3;
+    for (auto &piece : shifted.depot_bus)
+        piece.x += 3;
+    for (auto &source : shifted.sources)
+        source.x += 3;
+    shifted.rebuilding_port->x += 3;
+    auto shifted_options = options;
+    shifted_options.local_area = &shifted;
+    BlueprintSolver shifted_solver(data.facilities, data.region.resources, data.areas,
+                                   shifted_options, &solver);
+    auto shifted_copper = copper;
+    shifted_copper.candidate_area = shifted.name;
+    check(shifted_solver.solve(shifted_copper, reused, true) &&
+              reused.fixed_area == shifted.name &&
+              reused.area_origin.first == layout.area_origin.first + 3 &&
+              reused.area_origin.second == layout.area_origin.second &&
+              reused.conveyor_paths == layout.conveyor_paths,
+          "Reuse one Wuling route at a translated set of physical connections");
+    auto shifted_bus = shifted;
+    shifted_bus.name = "misaligned";
+    shifted_bus.pac_height += 8;
+    for (auto &piece : shifted_bus.depot_bus)
+        piece.y += 8;
+    shifted_options.local_area = &shifted_bus;
+    BlueprintSolver misaligned_solver(data.facilities, data.region.resources, data.areas,
+                                      shifted_options, &solver);
+    check(!misaligned_solver.solve(shifted_copper, reused, true),
+          "Matching supply rates do not make a misaligned Depot Bus compatible");
+    auto alternative_facilities = data.facilities;
+    for (auto &facility : alternative_facilities)
+    {
+        const auto refinery = std::find_if(facility.recipes.begin(), facility.recipes.end(),
+                                           [](const Recipe &recipe)
+                                           { return recipe.id == "furnance_copper_nugget_1"; });
+        if (refinery == facility.recipes.end())
+            continue;
+        auto alternative = *refinery;
+        alternative.id = alternative.name = "alternate_cuprium_feed";
+        for (auto &ingredient : alternative.ingredients)
+            if (ingredient.item == "cuprium_ore")
+                ingredient.item = "item_carbon_mtl";
+        facility.recipes.push_back(std::move(alternative));
+    }
+    BlueprintSolver alternatives(alternative_facilities, data.region.resources, data.areas,
+                                 options, &solver);
+    auto first = copper;
+    check(alternatives.solve(first, reused), "Route the primary Cuprium recipe network");
+    const auto variants = alternatives.solve_alternatives(first);
+    check(!variants.empty() && variants.front().second.output_per_minute == 30 &&
+              first.mineral_consumption != variants.front().first.mineral_consumption &&
+              variants.front().first.layout_key() != first.layout_key(),
+          "Retain a full-speed blueprint with a different upstream recipe and mineral bill");
     const auto pump = std::find_if(layout.entities.begin(), layout.entities.end(),
                                    [](const auto &entity) { return entity.type == "pump_1"; });
     check(pump != layout.entities.end() && pump->x + layout.area_origin.first == 1 &&
@@ -1146,6 +1200,12 @@ void wuling(const std::filesystem::path &root)
               depot_product.factory_facilities.count("loader_1") &&
               depot_layout.depot_length > layout.depot_length,
           "A depot-loader output occupies an additional physical attachment");
+    Product sandleaf;
+    sandleaf.name = "sandleaf";
+    sandleaf.internal_supply_only = true;
+    check(solver.solve(sandleaf, depot_layout) && depot_layout.output_per_minute == 30 &&
+              sandleaf.factory_facilities.count("loader_1"),
+          "A dry Wuling crop module routes its harvest to a bus-mounted Depot Loader");
 
     std::map<std::string, double> powers;
     for (const auto &facility : data.facilities)
@@ -1248,6 +1308,12 @@ void wuling(const std::filesystem::path &root)
               std::abs(crop_plan.external_rates.at("item_liquid_water") - 0.5) < 1e-8 &&
               !crop_plan.startup_stock.empty(),
           "Hydroponic Jincao provides net output after recycling one flower per seed");
+    RecipeGraph drink_graph(data.facilities, reference.region.resources, true, &area);
+    const auto drink_plan = drink_graph.plan_target("jincao_drink", {}, true);
+    check(drink_plan.depot_plants.count("jincao") &&
+              std::none_of(drink_plan.steps.begin(), drink_plan.steps.end(), [](const auto &step)
+                           { return step.facility->name == "planting_unit"; }),
+          "Wuling crop consumers can import Jincao through the Depot");
 
     const auto array_plan = crops.plan_target("item_copper_enr_heng");
     const auto array_network =
