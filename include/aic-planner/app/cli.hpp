@@ -29,7 +29,6 @@ struct CliOptions
     std::string folder;
     std::string target;
     std::string enkad_directory;
-    bool no_layouts = false;
     bool show_recipe_graph = false;
     bool show_production_network = false;
     bool show_blueprints = false;

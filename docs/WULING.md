@@ -5,7 +5,7 @@ Wuling uses the shared AKEData catalog. The shipped dataset provides a reference
 ```sh
 ./build/bin/aic_planner --list-products data/wuling
 ./build/bin/aic_planner --validate data/wuling
-./build/bin/aic_planner --product cuprium_part --blueprints-only data/wuling
+./build/bin/aic_planner --product cuprium_part --blueprints-only --show-blueprints data/wuling
 ./build/bin/aic_planner data/wuling
 ```
 
@@ -75,7 +75,7 @@ Wuling defaults to `cp-sat-grouped`. The placement options include `cp-sat` and 
 
 An area-bound blueprint reports its absolute origin. Add that origin to each local tile position in the map. Nearby Depot Bus Ports (`DP`) and Sections (`DB`) appear as shared area facilities. A colored route on the Depot Bus background is a liquid or gas pipe above it. This overlap is available independently of `allow_pipe_over_belt`, which controls pipe crossings over belts. The reported factory bounding box covers the factory and its routes. Shared bus pieces can extend the preview beyond that box.
 
-The regional area map draws the entire configured Depot Bus once per area, including areas with no selected factories. Regional placement reserves those ground tiles for the bus and allows anchored pipes to cross overhead.
+With `--show-blueprints`, the regional area map draws the entire configured Depot Bus once per area, including areas with no selected factories. Regional placement reserves those ground tiles for the bus and allows anchored pipes to cross overhead.
 
 `--validate` rejects a configured bus that is already over a cap. The regional solve enforces the caps on installed and generated facilities together. It reports each configured cap under **Depot Facility Limits**, including areas where it places no factories. Enter bus pieces in `depot_bus` and use the `facilities` counts for additional infrastructure.
 

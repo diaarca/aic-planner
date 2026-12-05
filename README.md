@@ -20,7 +20,7 @@ Facility backgrounds identify machine types. Conveyor lines connect the faciliti
 
 ```sh
 ./build/bin/aic_planner --blueprint-algorithm cp-sat \
-  --product ferrium_part --blueprints-only data/test
+  --product ferrium_part --blueprints-only --show-blueprints data/test
 ```
 
 <details>
@@ -32,7 +32,7 @@ This example combines Ferrium Part and Originium Powder production in a packagin
 
 ```sh
 ./build/bin/aic_planner --blueprint-algorithm cp-sat \
-  --product sc_valley_battery --blueprints-only data/test
+  --product sc_valley_battery --blueprints-only --show-blueprints data/test
 ```
 
 </details>
@@ -59,7 +59,7 @@ Run directly from GitHub or install the command in your user profile:
 nix run github:diaarca/aic-planner -- --help
 nix profile install github:diaarca/aic-planner
 # With a local or custom dataset:
-aic_planner --no-layouts data/valley_iv
+aic_planner data/valley_iv
 ```
 
 The GitHub commands use `main`; append `/COMMIT_SHA` to pin a specific revision. For profile upgrades, use `nix profile list` to find the installed entry, then `nix profile upgrade NAME`.
@@ -92,25 +92,25 @@ A normal run reports blueprint generation progress and displays the regional pla
 
 - `--show-recipe-graph` prints the selected recipes, their inputs and outputs per cycle, and the planned supply and production rates.
 - `--show-production-network` prints the individual facilities and the material flows between their ports before placement.
-- `--show-blueprints` prints each successfully routed factory map as it becomes available and then continues to regional optimization.
+- `--show-blueprints` prints each successfully routed factory map as it becomes available and includes packed area maps in the regional plan.
 
-Use `--blueprints-only` to print the factory blueprints and skip regional optimization. The `--product`, `--plant-loop`, and `--seed-loop` options also print the selected blueprints. Use `--no-layouts` to hide factory and regional maps while keeping any requested graph views. Progress and diagnostics go to stderr. Plans and requested views go to stdout. Select diagnostic detail with `--log-level error|warning|info|debug`.
+Use `--blueprints-only` to require successful generation for every requested target and skip regional optimization. Combine it with `--show-blueprints` to inspect the factory maps. The `--plant-loop` and `--seed-loop` commands skip regional optimization automatically. Progress and diagnostics go to stderr. Plans and requested views go to stdout. Select diagnostic detail with `--log-level error|warning|info|debug`.
 
 Use `--profile` to report elapsed time in seconds for dataset extraction, recipe graph generation, production network generation, blueprint generation, and global regional optimization. The report is logged at info level. It sums work across products, areas, and retries and marks stages that were skipped. Total runtime also includes terminal views, exports, and other work outside the five stages.
 
 The blueprint breakdown separates CP-SAT model construction and updates, facility placement, candidate routing, power coverage, compaction, repair routing during compaction, layout assembly, and cache work. Facility placement reports a separate time for each algorithm that ran, including any ungrouped CP-SAT fallback. The indented rows add up to the blueprint generation total before rounding. Layout assembly covers building and finalizing the blueprint data.
 
 ```sh
-./build/bin/aic_planner --profile --no-layouts data/wuling
+./build/bin/aic_planner --profile data/wuling
 ```
 
 For function-level profiling, build with debug symbols (`configure -DCMAKE_BUILD_TYPE=RelWithDebInfo` and `build`) and record a run with Samply. [Samply documentation](https://github.com/mstange/samply#readme)
 
 ```sh
-nix shell nixpkgs#samply -c samply record ./build/bin/aic_planner --no-layouts data/wuling
+nix shell nixpkgs#samply -c samply record ./build/bin/aic_planner data/wuling
 ```
 
-`--validate` checks inputs and material balances without running placement. Invalid datasets and unsupported explicitly selected recipe chains fail validation. With automatic recipes, unsupported targets are reported and counted. Ordinary planning skips unsupported targets and fails if no blueprint can be generated or the regional solve fails. Use `--blueprints-only` to require successful placement and routing for every requested target.
+`--validate` checks inputs and material balances without running placement. Invalid datasets and unsupported explicitly selected recipe chains fail validation. With automatic recipes, unsupported targets are reported and counted. Ordinary planning skips unsupported targets and fails if no blueprint can be generated or the regional solve fails.
 
 Valley IV defaults to row expansion. Wuling defaults to grouped CP-SAT and also supports the experimental greedy placer. Both regions default to standalone crop loops that supply factories through the regional Depot.
 
@@ -130,13 +130,13 @@ Use `--blueprint-size WIDTHxHEIGHT` to set the maximum finished footprint, inclu
 
 ```sh
 ./build/bin/aic_planner --product hc_valley_battery --blueprints-only \
-  --blueprint-size 62x70 --compact-seconds 1 data/valley_iv
+  --show-blueprints --blueprint-size 62x70 --compact-seconds 1 data/valley_iv
 ```
 
 ### View a blueprint in EnKAD
 
 ```sh
-./build/bin/aic_planner --plant-loop sandleaf --no-layouts --export-enkad exports data/valley_iv
+./build/bin/aic_planner --plant-loop sandleaf --export-enkad exports data/valley_iv
 ```
 
 Copy the contents of `exports/sandleaf.json`. Open a new plan, paste onto the factory grid, and click to place the blueprint. For factories with unloaders, place them against a depot bus in the editor. [EnKAD factory editor](https://enkad.enka.network/)
@@ -187,10 +187,10 @@ Each generated blueprint runs its final production facility at **100% utilizatio
 
 ```sh
 ./build/bin/aic_planner --list-seed-loops data/valley_iv
-./build/bin/aic_planner --plant-loop sandleaf data/valley_iv
-./build/bin/aic_planner --seed-loop sandleaf_seed data/valley_iv
-./build/bin/aic_planner --product hc_valley_battery --blueprints-only data/valley_iv
-./build/bin/aic_planner --blueprints-only --no-layouts data/valley_iv
+./build/bin/aic_planner --plant-loop sandleaf --show-blueprints data/valley_iv
+./build/bin/aic_planner --seed-loop sandleaf_seed --show-blueprints data/valley_iv
+./build/bin/aic_planner --product hc_valley_battery --blueprints-only --show-blueprints data/valley_iv
+./build/bin/aic_planner --blueprints-only data/valley_iv
 ```
 
 ### Supply plants through the depot
@@ -198,7 +198,7 @@ Each generated blueprint runs its final production facility at **100% utilizatio
 With depot plant supply, the regional solver places enough standalone loops to cover the full-speed demand of every installed consumer. It counts the loops' footprint and power. Valley IV crop loops can occupy areas without depot frontage. Wuling crop loops load into a local Depot Bus and hydroponic crops need a local water connection. The `Depot Plant Supply` report shows loop counts, demand, and capacity across the shared regional Depot.
 
 ```sh
-./build/bin/aic_planner --product hc_valley_battery --no-layouts data/valley_iv
+./build/bin/aic_planner --product hc_valley_battery data/valley_iv
 ```
 
 One HC Valley Battery factory needs 50 Sandleaf/min to produce six batteries per minute, so it requires two 30/min Sandleaf loops. `--blueprints-only` generates both blueprint types and reports the consumer's input rate. `--export-enkad` includes the crop-loop files and configures the plants on the consuming unloaders.

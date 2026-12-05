@@ -175,8 +175,6 @@ BlueprintPortfolio generate_blueprints(const Dataset &data, const CliOptions &op
     size_t exported = 0;
     size_t requested_blueprints = data.products.size();
     const bool inspect_blueprints = options.blueprints_only || !options.target.empty();
-    const bool show_blueprints =
-        !options.no_layouts && (options.show_blueprints || inspect_blueprints);
     std::set<std::string> generated;
     BlueprintPortfolio portfolio;
     log(LogLevel::Info, "Generating factory blueprints for ", data.products.size(),
@@ -207,7 +205,7 @@ BlueprintPortfolio generate_blueprints(const Dataset &data, const CliOptions &op
             else if (new_target)
                 log(LogLevel::Info, "Blueprint progress: ", generated.size(), "/",
                     requested_blueprints);
-            if (show_blueprints)
+            if (options.show_blueprints)
             {
                 layout.print();
                 std::cout.flush();
@@ -329,7 +327,7 @@ bool solve_region(const Dataset &data, const CliOptions &options,
                   facility_powers, data.region);
     solver.set_blueprint_layouts(portfolio.layouts);
     solver.set_time_limit(options.solve_seconds);
-    solver.set_render_layouts(!options.no_layouts);
+    solver.set_render_layouts(options.show_blueprints);
     return solver.solve(profile) && portfolio.exports_complete;
 }
 

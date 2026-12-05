@@ -51,9 +51,9 @@ void command_line()
     check(profiled.profile && profiled.verbosity == LogLevel::Debug &&
               profiled.command == Command::Validate && !parse({"data/test"}).profile,
           "Profiling must be opt-in and available during validation");
-    const auto crop = parse({"--plant-loop", "sandleaf", "--no-layouts", "data/valley_iv"});
+    const auto crop = parse({"--plant-loop", "sandleaf", "data/valley_iv"});
     check(crop.target_kind == TargetKind::Plant && crop.target == "sandleaf" &&
-              crop.blueprints_only && crop.no_layouts,
+              crop.blueprints_only && !crop.show_blueprints,
           "Plant helper must select a blueprint target without starting regional optimization");
     const auto displays = parse({"--show-recipe-graph", "--show-production-network",
                                  "--show-blueprints", "data/test"});
@@ -65,7 +65,8 @@ void command_line()
     check(parse({"--validate", "--product", "ferrium_part", "data/test"}).command ==
               Command::Validate,
           "Product selection remains available during validation");
-    rejects([&] { parse({"--product", "--no-layouts", "data/test"}); }, "Missing value");
+    rejects([&] { parse({"--no-layouts", "data/test"}); }, "Unknown argument");
+    rejects([&] { parse({"--product", "--show-blueprints", "data/test"}); }, "Missing value");
     rejects(
         [&] {
             parse({"--seed-loop", "sandleaf_seed", "--plant-loop", "sandleaf", "data/valley_iv"});
