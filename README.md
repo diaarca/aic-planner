@@ -96,6 +96,20 @@ A normal run reports blueprint generation progress and displays the regional pla
 
 Use `--blueprints-only` to print the factory blueprints and skip regional optimization. The `--product`, `--plant-loop`, and `--seed-loop` options also print the selected blueprints. Use `--no-layouts` to hide factory and regional maps while keeping any requested graph views. Progress and diagnostics go to stderr. Plans and requested views go to stdout. Select diagnostic detail with `--log-level error|warning|info|debug`.
 
+Use `--profile` to report elapsed time in seconds for dataset extraction, recipe graph generation, production network generation, blueprint generation, and global regional optimization. The report is logged at info level. It sums work across products, areas, and retries and marks stages that were skipped. Total runtime also includes terminal views, exports, and other work outside the five stages.
+
+The blueprint breakdown separates CP-SAT model construction and updates, facility placement, candidate routing, power coverage, compaction, repair routing during compaction, layout assembly, and cache work. Facility placement reports a separate time for each algorithm that ran, including any ungrouped CP-SAT fallback. The indented rows add up to the blueprint generation total before rounding. Layout assembly covers building and finalizing the blueprint data.
+
+```sh
+./build/bin/aic_planner --profile --no-layouts data/wuling
+```
+
+For function-level profiling, build with debug symbols (`configure -DCMAKE_BUILD_TYPE=RelWithDebInfo` and `build`) and record a run with Samply. [Samply documentation](https://github.com/mstange/samply#readme)
+
+```sh
+nix shell nixpkgs#samply -c samply record ./build/bin/aic_planner --no-layouts data/wuling
+```
+
 `--validate` checks inputs and material balances without running placement. Invalid datasets and unsupported explicitly selected recipe chains fail validation. With automatic recipes, unsupported targets are reported and counted. Ordinary planning skips unsupported targets and fails if no blueprint can be generated or the regional solve fails. Use `--blueprints-only` to require successful placement and routing for every requested target.
 
 Valley IV defaults to row expansion. Wuling defaults to grouped CP-SAT and requires a CP-SAT mode for its area-local logistics. Both regions default to standalone crop loops that supply factories through the regional Depot.

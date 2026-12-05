@@ -1,5 +1,6 @@
 #include "aic-planner/regional/solver.hpp"
 #include "aic-planner/logging.hpp"
+#include "aic-planner/profiling.hpp"
 #include <algorithm>
 #include <cmath>
 #include <iomanip>
@@ -28,8 +29,9 @@ void Solver::set_blueprint_layouts(const std::map<std::string, BlueprintLayout> 
     product_layouts_ = layouts;
 }
 
-bool Solver::solve()
+bool Solver::solve(PlannerProfile *profile)
 {
+    StageTimer timer(profile, ProfileStage::Regional);
     if (product_layouts_.size() != products_.size())
         throw std::invalid_argument("Every product requires a routed blueprint");
     // Compute scaling factor for fuel duration to keep all coefficients integer
@@ -51,7 +53,9 @@ bool Solver::solve()
     instantiate_variables();
     declare_constraints();
 
-    if (solve_model())
+    const bool solved = solve_model();
+    timer.stop();
+    if (solved)
     {
         display_solution();
         return true;

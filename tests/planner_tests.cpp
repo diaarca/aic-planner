@@ -6,6 +6,7 @@
 #include "aic-planner/output/enkad_export.hpp"
 #include "aic-planner/logging.hpp"
 #include "aic-planner/production/production_network.hpp"
+#include "aic-planner/profiling.hpp"
 #include "aic-planner/regional/solver.hpp"
 #include <algorithm>
 #include <chrono>
@@ -46,6 +47,10 @@ void command_line()
         return parse_cli(static_cast<int>(argv.size()), argv.data());
     };
     check(parse({"--help"}).command == Command::Help, "Help must work without a dataset");
+    const auto profiled = parse({"--profile", "--log-level", "debug", "--validate", "data/test"});
+    check(profiled.profile && profiled.verbosity == LogLevel::Debug &&
+              profiled.command == Command::Validate && !parse({"data/test"}).profile,
+          "Profiling must be opt-in and available during validation");
     const auto crop = parse({"--plant-loop", "sandleaf", "--no-layouts", "data/valley_iv"});
     check(crop.target_kind == TargetKind::Plant && crop.target == "sandleaf" &&
               crop.blueprints_only && crop.no_layouts,
@@ -207,6 +212,21 @@ void routed_compaction()
               layout.conveyor_paths.front() ==
                   std::vector<std::pair<int, int>>{{0, 0}, {1, 0}, {2, 0}, {3, 0}, {4, 0}},
           "Compaction removes belt tiles while retaining both ports and the reserved approach");
+
+    layout.entities = {source, sink};
+    streams.front().fixed_path = {{1, 0}, {2, 0}, {2, 1}, {3, 1}, {4, 1}, {4, 0}, {5, 0}};
+    check(route_conveyors(layout, streams, 7, 2).feasible, "Detour fixture must route");
+    const auto initial_tiles = layout.belt_tiles();
+    streams.front().fixed_path.clear();
+    PlannerProfile profile;
+    compact_routed_blueprint(layout, streams, {},
+                             PlannerProfile::Clock::time_point::max(), &profile);
+    check(layout.is_conveyor_feasible && layout.belt_tiles() < initial_tiles,
+          "Repair compaction should keep the detour fixture routed with fewer belt tiles");
+    const auto repair_time = profile[ProfileStage::BlueprintCompactionRouting];
+    const auto compaction_time = profile[ProfileStage::BlueprintCompaction];
+    check(repair_time && compaction_time && *repair_time <= *compaction_time,
+          "Compaction repair routing should be measured within compaction");
 }
 
 void dependencies(const Dataset &fixture)

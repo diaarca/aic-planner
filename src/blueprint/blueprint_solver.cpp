@@ -2,6 +2,7 @@
 #include "aic-planner/blueprint/plant_module.hpp"
 #include "aic-planner/logging.hpp"
 #include "aic-planner/production/production_network.hpp"
+#include "aic-planner/profiling.hpp"
 #include <algorithm>
 #include <cmath>
 #include <iostream>
@@ -260,7 +261,7 @@ BlueprintSolver::BlueprintSolver(const std::vector<Facility> &facilities,
                                  const std::vector<Mineral> &minerals,
                                  const std::vector<Area> &areas, BlueprintOptions options,
                                  const BlueprintSolver *share_cache_with)
-    : graph_(facilities, minerals, options.automatic_recipes, options.local_area),
+    : graph_(facilities, minerals, options.automatic_recipes, options.local_area, options.profile),
       options_(options), areas_(areas),
       routed_layouts_(share_cache_with ? share_cache_with->routed_layouts_
                                       : std::make_shared<LayoutCache>())
@@ -533,6 +534,7 @@ bool BlueprintSolver::solve_plan(Product &product, BlueprintLayout &layout,
         plan.area && !delivery &&
         (plan.area->output_to_depot_bus ||
          (product.internal_supply_only && !plan.area->depot_bus.empty()));
+    StageTimer network_timer(options_.profile, ProfileStage::ProductionNetwork);
     auto network = build_factory_network(
         plan, product.name,
         graph_.facility(delivery ? delivery->facility
@@ -548,8 +550,10 @@ bool BlueprintSolver::solve_plan(Product &product, BlueprintLayout &layout,
                     [](const auto &entity) { return entity.needs_power; }))
         throw std::invalid_argument("No enabled power pylon in " + plan.area->name);
     const auto module_pylons = add_plant_pylons(network, electric_pylon_);
+    network_timer.stop();
     if (!reuse_only && options_.show_production_network)
         network.print(std::cout, product.layout_key());
+    const StageTimer blueprint_timer(options_.profile, ProfileStage::Blueprint);
     const auto &entities = network.entities;
     for (const auto &entity : entities)
         if (!entity.array_field)
@@ -591,6 +595,7 @@ bool BlueprintSolver::solve_plan(Product &product, BlueprintLayout &layout,
 
     auto finish = [&]
     {
+        const StageTimer timer(options_.profile, ProfileStage::BlueprintLayout);
         layout.output_per_minute = plan.target_rate * 60;
         layout.startup_items = plan.startup_items;
         layout.startup_stock = plan.startup_stock;
@@ -623,6 +628,7 @@ bool BlueprintSolver::solve_plan(Product &product, BlueprintLayout &layout,
         return true;
     };
     const bool cacheable = !network.delivery && !plan.projector;
+    StageTimer cache_timer(cacheable ? options_.profile : nullptr, ProfileStage::BlueprintCache);
     auto signature = cacheable ? layout_signature(network, plan, grid_w, grid_h, complex_network,
                                                    standalone_plant, anchored, electric_pylon_,
                                                    options_.allow_overpasses)
@@ -671,11 +677,13 @@ bool BlueprintSolver::solve_plan(Product &product, BlueprintLayout &layout,
         }
         layout.product_name = blueprint_name;
         relabel_layout(layout, network);
-        return finish();
-    };
-    if (cacheable && found != routed_layouts_->end() &&
-        std::any_of(found->second.begin(), found->second.end(), try_reuse))
         return true;
+    };
+    const bool reused = cacheable && found != routed_layouts_->end() &&
+                        std::any_of(found->second.begin(), found->second.end(), try_reuse);
+    cache_timer.stop();
+    if (reused)
+        return finish();
     if (reuse_only)
         return false;
 
@@ -686,8 +694,11 @@ bool BlueprintSolver::solve_plan(Product &product, BlueprintLayout &layout,
     if (!generate_layout(problem, network, layout))
         return false;
     if (cacheable)
+    {
+        const StageTimer timer(options_.profile, ProfileStage::BlueprintCache);
         (*routed_layouts_)[std::move(signature.key)].push_back(
             {layout, std::move(signature.entity_order), std::move(signature.stream_order)});
+    }
     return finish();
 }
 

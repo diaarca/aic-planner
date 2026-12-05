@@ -1,5 +1,6 @@
 #include "aic-planner/blueprint/blueprint_compactor.hpp"
 #include "aic-planner/blueprint/conveyor_router.hpp"
+#include "aic-planner/profiling.hpp"
 #include <algorithm>
 #include <array>
 #include <set>
@@ -85,8 +86,10 @@ std::array<std::set<int>, 2> protected_lines(const BlueprintLayout &layout,
 } // namespace
 
 void compact_routed_blueprint(BlueprintLayout &layout, const std::vector<StreamLink> &streams,
-                              std::vector<Cell> approaches, Clock::time_point repair_deadline)
+                              std::vector<Cell> approaches, Clock::time_point repair_deadline,
+                              PlannerProfile *profile)
 {
+    const StageTimer timer(profile, ProfileStage::BlueprintCompaction);
     auto normalize = [&](BlueprintLayout &current)
     {
         const auto [x, y] = current.normalize();
@@ -177,10 +180,16 @@ void compact_routed_blueprint(BlueprintLayout &layout, const std::vector<StreamL
                         // Hold all other belts in place while the affected belts negotiate.
                         const auto deadline =
                             std::min(repair_deadline, Clock::now() + std::chrono::milliseconds(35));
-                        if (!route_conveyors(candidate, candidate_streams,
-                                             layout.bounding_width - (axis == 0),
-                                             layout.bounding_height - (axis == 1), deadline, false)
-                                 .feasible)
+                        const auto routing = measure_stage(
+                            profile, ProfileStage::BlueprintCompactionRouting,
+                            [&]
+                            {
+                                return route_conveyors(candidate, candidate_streams,
+                                                       layout.bounding_width - (axis == 0),
+                                                       layout.bounding_height - (axis == 1),
+                                                       deadline, false);
+                            });
+                        if (!routing.feasible)
                             continue;
                     }
                     else

@@ -6,6 +6,7 @@
 namespace aic
 {
 struct Area;
+struct PlannerProfile;
 
 enum class BlueprintAlgorithm
 {
@@ -27,5 +28,6 @@ struct BlueprintOptions
     const Area *local_area = nullptr;
     bool show_recipe_graph = false;
     bool show_production_network = false;
+    PlannerProfile *profile = nullptr;
 };
 } // namespace aic

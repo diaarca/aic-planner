@@ -3,9 +3,11 @@
 #include "aic-planner/data/dataset.hpp"
 #include "aic-planner/logging.hpp"
 #include "aic-planner/output/enkad_export.hpp"
+#include "aic-planner/profiling.hpp"
 #include "aic-planner/regional/solver.hpp"
 #include <algorithm>
 #include <filesystem>
+#include <iomanip>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -18,6 +20,8 @@
 namespace
 {
 using namespace aic;
+
+constexpr auto profile_log_level = LogLevel::Info;
 
 void select_target(Dataset &data, const CliOptions &options, const RecipeGraph &graph, bool wuling)
 {
@@ -53,7 +57,7 @@ void select_target(Dataset &data, const CliOptions &options, const RecipeGraph &
 }
 
 void validate_production(const Dataset &data, const std::vector<const Area *> &area_contexts,
-                         bool depot_plants, bool wuling)
+                         bool depot_plants, bool wuling, PlannerProfile *profile)
 {
     const auto validate_plan = [&](const auto &validate, const Product &product, const Area *area,
                                    std::set<std::string> active) -> void
@@ -61,7 +65,7 @@ void validate_production(const Dataset &data, const std::vector<const Area *> &a
         if (!active.insert(product.name).second)
             throw std::invalid_argument("Cyclic Depot dependency for " + product.name);
         const RecipeGraph candidate(data.facilities, data.region.resources, data.automatic_recipes,
-                                    area);
+                                    area, profile);
         const auto inputs =
             product.rebuilding ? std::set<std::string>{} : candidate.depot_inputs_for(product.name);
         ProductionPlan plan;
@@ -137,7 +141,8 @@ struct BlueprintPortfolio
 };
 
 BlueprintPortfolio generate_blueprints(const Dataset &data, const CliOptions &options,
-                                       const std::vector<const Area *> &area_contexts, bool wuling)
+                                       const std::vector<const Area *> &area_contexts, bool wuling,
+                                       PlannerProfile *profile)
 {
     BlueprintOptions blueprint_options;
     blueprint_options.automatic_recipes = data.automatic_recipes;
@@ -147,6 +152,7 @@ BlueprintPortfolio generate_blueprints(const Dataset &data, const CliOptions &op
     blueprint_options.blueprint_size = options.blueprint_size;
     blueprint_options.show_recipe_graph = options.show_recipe_graph;
     blueprint_options.show_production_network = options.show_production_network;
+    blueprint_options.profile = profile;
     blueprint_options.depot_plants = options.depot_plants.value_or(true);
     blueprint_options.algorithm = options.blueprint_algorithm.value_or(
         wuling ? BlueprintAlgorithm::CpSatGrouped : BlueprintAlgorithm::RowExpansion);
@@ -294,7 +300,7 @@ BlueprintPortfolio generate_blueprints(const Dataset &data, const CliOptions &op
 }
 
 bool solve_region(const Dataset &data, const CliOptions &options,
-                  const BlueprintPortfolio &portfolio)
+                  const BlueprintPortfolio &portfolio, PlannerProfile *profile)
 {
     std::map<std::string, double> facility_powers;
     for (const auto &facility : data.facilities)
@@ -305,13 +311,141 @@ bool solve_region(const Dataset &data, const CliOptions &options,
     solver.set_blueprint_layouts(portfolio.layouts);
     solver.set_time_limit(options.solve_seconds);
     solver.set_render_layouts(!options.no_layouts);
-    return solver.solve() && portfolio.exports_complete;
+    return solver.solve(profile) && portfolio.exports_complete;
+}
+
+void report_profile(const PlannerProfile &profile)
+{
+    using Duration = PlannerProfile::Clock::duration;
+    const auto total = PlannerProfile::Clock::now() - profile.started;
+    const auto report = [](const char *name, std::optional<Duration> elapsed)
+    {
+        if (elapsed)
+        {
+            const auto seconds = std::chrono::duration<double>(*elapsed).count();
+            log(profile_log_level, "Profile | ", name, " | ", std::fixed, std::setprecision(6),
+                seconds, " s");
+        }
+        else
+            log(profile_log_level, "Profile | ", name, " | skipped");
+    };
+    report("Dataset extraction", profile[ProfileStage::Dataset]);
+    report("Recipe graph generation", profile[ProfileStage::RecipeGraph]);
+    report("Production network generation", profile[ProfileStage::ProductionNetwork]);
+    const auto blueprint = profile[ProfileStage::Blueprint];
+    report("Blueprint generation", blueprint);
+    if (blueprint)
+    {
+        auto remaining = *blueprint;
+        const auto report_detail = [&](const char *name, std::optional<Duration> elapsed)
+        {
+            report(name, elapsed);
+            remaining -= elapsed.value_or(Duration{});
+        };
+        report_detail("  Placement model construction (CP-SAT)",
+                      profile[ProfileStage::BlueprintPlacementModel]);
+        const std::pair<ProfileStage, const char *> placement_stages[] = {
+            {ProfileStage::BlueprintPlacementRowExpansion, "  Facility placement (row-expansion)"},
+            {ProfileStage::BlueprintPlacementCpSatGrouped, "  Facility placement (cp-sat-grouped)"},
+            {ProfileStage::BlueprintPlacementCpSat, "  Facility placement (cp-sat)"},
+        };
+        bool placement_measured = false;
+        for (const auto &[stage, name] : placement_stages)
+            if (const auto elapsed = profile[stage])
+            {
+                report_detail(name, elapsed);
+                placement_measured = true;
+            }
+        if (!placement_measured)
+            report("  Facility placement", std::nullopt);
+
+        const std::pair<ProfileStage, const char *> stages[] = {
+            {ProfileStage::BlueprintRouting, "  Candidate routing"},
+            {ProfileStage::BlueprintPowerCoverage, "  Power coverage"},
+            {ProfileStage::BlueprintCompaction, "  Compaction"},
+            {ProfileStage::BlueprintCompactionRouting, "  Compaction repair routing"},
+            {ProfileStage::BlueprintLayout, "  Layout assembly"},
+            {ProfileStage::BlueprintCache, "  Layout cache"},
+        };
+        for (const auto &[stage, name] : stages)
+        {
+            auto elapsed = profile[stage];
+            // Report compaction repair routing in its own row.
+            if (stage == ProfileStage::BlueprintCompaction && elapsed)
+                *elapsed -= profile[ProfileStage::BlueprintCompactionRouting].value_or(Duration{});
+            report_detail(name, elapsed);
+        }
+        report("  Other blueprint work", remaining);
+    }
+    report("Global regional optimization", profile[ProfileStage::Regional]);
+    report("Total planner runtime", total);
+}
+int run_planner(const CliOptions &options, PlannerProfile *profile)
+{
+    Dataset data = measure_stage(profile, ProfileStage::Dataset,
+                                 [&] { return Dataset::load(options.folder); });
+    const bool wuling = data.region.market_region == "domain_2";
+    const auto configured_area = [](const Area &area)
+    { return area.pac_width > 0 && area.pac_height > 0; };
+    std::vector<const Area *> area_contexts;
+    if (wuling)
+        for (const auto &area : data.areas)
+            if (configured_area(area))
+                area_contexts.push_back(&area);
+    if (!wuling)
+        area_contexts.push_back(nullptr);
+    RecipeGraph graph(data.facilities, data.region.resources, data.automatic_recipes,
+                      area_contexts.empty() ? nullptr : area_contexts.front(), profile);
+    select_target(data, options, graph, wuling);
+    if (options.command == Command::ListSeedLoops)
+    {
+        std::cout << "Seed output | Starter flower type\n";
+        for (const auto &loop : graph.seed_loops())
+            std::cout << loop.seed << " | " << loop.flower << '\n';
+        return 0;
+    }
+    if (options.command == Command::ListProducts)
+    {
+        std::cout << "Sellable products (price per item"
+                  << (data.region.currency.empty() ? "" : ", " + data.region.currency) << ")\n";
+        for (const auto &product : data.products)
+            std::cout << product.name << ": " << product.value << '\n';
+        return 0;
+    }
+    if (area_contexts.empty())
+        throw std::invalid_argument(
+            "Wuling areas.json needs an area with pac_width and pac_height");
+    if (wuling && data.region.storage <= 0)
+        throw std::invalid_argument("Wuling region.json needs a positive storage value");
+    if (wuling && !data.region.base_power_configured)
+        throw std::invalid_argument("Wuling region.json needs an explicit base_power value");
+    if (!options.target.empty())
+        data.region.rebuilding_orders.clear();
+    for (const auto &order : data.region.rebuilding_orders)
+    {
+        Product target;
+        target.name = order.first;
+        target.rebuilding = true;
+        data.products.push_back(std::move(target));
+    }
+    if (options.command == Command::Validate)
+    {
+        validate_production(data, area_contexts, options.depot_plants.value_or(true), wuling,
+                            profile);
+        return 0;
+    }
+    const auto portfolio = generate_blueprints(data, options, area_contexts, wuling, profile);
+    if (options.blueprints_only)
+        return portfolio.blueprints_complete && portfolio.exports_complete ? 0 : 1;
+    return solve_region(data, options, portfolio, profile) ? 0 : 1;
 }
 } // namespace
 
 int main(int argc, char *argv[])
 {
     using namespace aic;
+    std::optional<PlannerProfile> profile;
+    int exit_code = 1;
     try
     {
         const auto options = parse_cli(argc, argv);
@@ -321,64 +455,15 @@ int main(int argc, char *argv[])
             std::cout << cli_usage();
             return 0;
         }
-        Dataset data = Dataset::load(options.folder);
-        const bool wuling = data.region.market_region == "domain_2";
-        const auto configured_area = [](const Area &area)
-        { return area.pac_width > 0 && area.pac_height > 0; };
-        std::vector<const Area *> area_contexts;
-        if (wuling)
-            for (const auto &area : data.areas)
-                if (configured_area(area))
-                    area_contexts.push_back(&area);
-        if (!wuling)
-            area_contexts.push_back(nullptr);
-        RecipeGraph graph(data.facilities, data.region.resources, data.automatic_recipes,
-                          area_contexts.empty() ? nullptr : area_contexts.front());
-        select_target(data, options, graph, wuling);
-        if (options.command == Command::ListSeedLoops)
-        {
-            std::cout << "Seed output | Starter flower type\n";
-            for (const auto &loop : graph.seed_loops())
-                std::cout << loop.seed << " | " << loop.flower << '\n';
-            return 0;
-        }
-        if (options.command == Command::ListProducts)
-        {
-            std::cout << "Sellable products (price per item"
-                      << (data.region.currency.empty() ? "" : ", " + data.region.currency) << ")\n";
-            for (const auto &product : data.products)
-                std::cout << product.name << ": " << product.value << '\n';
-            return 0;
-        }
-        if (area_contexts.empty())
-            throw std::invalid_argument(
-                "Wuling areas.json needs an area with pac_width and pac_height");
-        if (wuling && data.region.storage <= 0)
-            throw std::invalid_argument("Wuling region.json needs a positive storage value");
-        if (wuling && !data.region.base_power_configured)
-            throw std::invalid_argument("Wuling region.json needs an explicit base_power value");
-        if (!options.target.empty())
-            data.region.rebuilding_orders.clear();
-        for (const auto &order : data.region.rebuilding_orders)
-        {
-            Product target;
-            target.name = order.first;
-            target.rebuilding = true;
-            data.products.push_back(std::move(target));
-        }
-        if (options.command == Command::Validate)
-        {
-            validate_production(data, area_contexts, options.depot_plants.value_or(true), wuling);
-            return 0;
-        }
-        const auto portfolio = generate_blueprints(data, options, area_contexts, wuling);
-        if (options.blueprints_only)
-            return portfolio.blueprints_complete && portfolio.exports_complete ? 0 : 1;
-        return solve_region(data, options, portfolio) ? 0 : 1;
+        if (options.profile && log_level >= profile_log_level)
+            profile.emplace();
+        exit_code = run_planner(options, profile ? &*profile : nullptr);
     }
     catch (const std::exception &error)
     {
         log(LogLevel::Error, error.what());
-        return 1;
     }
+    if (profile)
+        report_profile(*profile);
+    return exit_code;
 }

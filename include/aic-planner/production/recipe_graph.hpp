@@ -8,6 +8,8 @@
 
 namespace aic
 {
+struct PlannerProfile;
+
 enum class SeedLoopRole
 {
     None,
@@ -66,7 +68,8 @@ class RecipeGraph
 {
   public:
     RecipeGraph(const std::vector<Facility> &facilities, const std::vector<Mineral> &resources,
-                bool automatic = false, const Area *area = nullptr);
+                bool automatic = false, const Area *area = nullptr,
+                PlannerProfile *profile = nullptr);
     const Recipe *find_recipe(const std::string &item, const Facility *&facility) const;
     const Facility &facility(const std::string &name) const;
     bool is_resource(const std::string &item) const;
@@ -89,6 +92,7 @@ class RecipeGraph
     const Area *area_;
     std::map<std::string, const Facility *> facilities_;
     bool automatic_ = false;
+    PlannerProfile *profile_;
     mutable std::map<std::string, std::pair<const Facility *, const Recipe *>> selected_;
 };
 } // namespace aic

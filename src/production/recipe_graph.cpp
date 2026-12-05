@@ -1,5 +1,6 @@
 #include "aic-planner/production/recipe_graph.hpp"
 #include "aic-planner/logging.hpp"
+#include "aic-planner/profiling.hpp"
 #include "ortools/linear_solver/linear_solver.h"
 #include <algorithm>
 #include <cmath>
@@ -26,9 +27,11 @@ static double seed_loop_period(const SeedLoopSpec &loop)
 }
 
 RecipeGraph::RecipeGraph(const std::vector<Facility> &facilities,
-                         const std::vector<Mineral> &resources, bool automatic, const Area *area)
-    : area_(area), automatic_(automatic)
+                         const std::vector<Mineral> &resources, bool automatic, const Area *area,
+                         PlannerProfile *profile)
+    : area_(area), automatic_(automatic), profile_(profile)
 {
+    const StageTimer timer(profile_, ProfileStage::RecipeGraph);
     for (const auto &resource : resources)
         resources_.insert(resource.name);
     if (area_)
@@ -135,6 +138,7 @@ ProductionPlan RecipeGraph::plan_target(const std::string &target,
                                          const std::set<std::string> &depot_intermediates,
                                          int final_instances, const Recipe *excluded_recipe) const
 {
+    const StageTimer timer(profile_, ProfileStage::RecipeGraph);
     using namespace operations_research;
     using Choice = std::pair<const Facility *, const Recipe *>;
     const auto loops = seed_loops();

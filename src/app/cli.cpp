@@ -7,7 +7,8 @@ namespace aic
 {
 std::string cli_usage()
 {
-    return "Usage: aic_planner [--log-level error|warning|info|debug] [--validate] [--no-layouts] "
+    return "Usage: aic_planner [--log-level error|warning|info|debug] [--profile] [--validate] "
+           "[--no-layouts] "
            "[--list-products] [--product name] [--blueprints-only] [--solve-seconds seconds] "
            "[--show-recipe-graph] [--show-production-network] [--show-blueprints] "
            "[--blueprint-algorithm cp-sat|cp-sat-grouped|row-expansion] "
@@ -127,6 +128,8 @@ CliOptions parse_cli(int argc, const char *const argv[])
             set_command(Command::ListSeedLoops);
         else if (argument == "--validate")
             set_command(Command::Validate);
+        else if (argument == "--profile")
+            options.profile = true;
         else if (argument == "--no-layouts")
             options.no_layouts = true;
         else if (argument == "--show-recipe-graph")

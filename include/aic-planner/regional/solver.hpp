@@ -14,6 +14,7 @@
 
 namespace aic
 {
+struct PlannerProfile;
 
 inline constexpr int inventory_horizon_hours = 48;
 
@@ -23,7 +24,7 @@ class Solver
     Solver(const std::vector<Product> &products, const std::vector<Mineral> &mineral_limits,
            const std::vector<Area> &areas, const std::vector<Fuel> &fuels,
            const std::map<std::string, double> &facility_power, const Region &region);
-    bool solve();
+    bool solve(PlannerProfile *profile = nullptr);
     void set_time_limit(double seconds)
     {
         time_limit_seconds_ = seconds;
