@@ -1,4 +1,5 @@
 #include "aic-planner/blueprint/blueprint_compactor.hpp"
+#include "aic-planner/blueprint/conveyor_router.hpp"
 #include "aic-planner/blueprint/blueprint_solver.hpp"
 #include "aic-planner/app/cli.hpp"
 #include "aic-planner/data/dataset.hpp"
@@ -49,6 +50,13 @@ void command_line()
     check(crop.target_kind == TargetKind::Plant && crop.target == "sandleaf" &&
               crop.blueprints_only && crop.no_layouts,
           "Plant helper must select a blueprint target without starting regional optimization");
+    const auto displays = parse({"--show-recipe-graph", "--show-production-network",
+                                 "--show-blueprints", "data/test"});
+    check(displays.show_recipe_graph && displays.show_production_network &&
+              displays.show_blueprints && !displays.blueprints_only,
+          "Display options can be combined during regional planning");
+    rejects([&] { parse({"--validate", "--show-recipe-graph", "data/test"}); },
+            "require planning");
     check(parse({"--validate", "--product", "ferrium_part", "data/test"}).command ==
               Command::Validate,
           "Product selection remains available during validation");
@@ -430,7 +438,7 @@ void production_flows(const Dataset &data)
     Recipe fast;
     fast.name = "parallel_belt_fixture";
     fast.time = 1;
-    fast.products.push_back({"parallel_output", 1});
+    fast.products.push_back({"parallel_output", 1, MaterialPhase::Solid, {}});
     ProductionPlan parallel_plan;
     parallel_plan.target_rate = 1;
     parallel_plan.steps.push_back(
@@ -535,10 +543,8 @@ void standalone_seed_loop(const Dataset &data)
           "No depot frontage or ongoing external material supply");
     check(layout.startup_stock == plan.startup_stock && layout.startup_items == plan.startup_items,
           "Compaction preserves the startup inventory");
-    check(layout.is_conveyor_feasible && !layout.conveyor_cells.empty() &&
-              target.factory_width == layout.bounding_width &&
-              target.factory_height == layout.bounding_height,
-          "Regional planning uses the final routed footprint");
+    check(layout.is_conveyor_feasible && !layout.conveyor_cells.empty(),
+          "The standalone seed blueprint has a physical route");
     check_power_coverage(data, target, layout);
 }
 
@@ -720,7 +726,7 @@ void shared_layout(const Dataset &data)
     Product citrome;
     citrome.name = "canned_citrome_c";
     BlueprintLayout buck_layout, citrome_layout;
-    check(solver.solve(buck, buck_layout) && solver.solve(citrome, citrome_layout),
+    check(solver.solve(buck, buck_layout) && solver.solve(citrome, citrome_layout, true),
           "Both capsule variants must have a routed blueprint");
     check(buck_layout.conveyor_paths == citrome_layout.conveyor_paths &&
               buck_layout.conveyor_cells == citrome_layout.conveyor_cells &&
@@ -762,9 +768,6 @@ void regional_model()
     product.value = 0.5;
     product.production_time = 2;
     product.mineral_consumption["ore"] = 1.5;
-    product.factory_width = 6;
-    product.factory_height = 6;
-    product.factory_depot = 3;
     std::vector<Product> products{product};
     std::vector<Mineral> resources{{"ore", 4}};
     Area area;
@@ -793,6 +796,10 @@ void regional_model()
         "Fractional resource consumption must bound output to two units; retain fractional price");
     check(solver.solve() && std::abs(solver.objective_value() - 1) < 1e-9,
           "Repeated solving must start from a fresh model");
+    products[0].coproduct_per_unit["residue"] = 20;
+    check(solver.solve() && std::abs(solver.objective_value() - 0.5) < 1e-9,
+          "Stockpiled coproducts must constrain production over the inventory horizon");
+    products[0].coproduct_per_unit.clear();
     // A zero-slot area must force factory and production counts to zero.
     areas[0].static_depots.clear();
     areas[0].pac_depot_width = 0;
@@ -826,6 +833,71 @@ void regional_model()
     self_powered.set_blueprint_layouts({{"battery", rectangle}});
     check(self_powered.solve() && self_powered.objective_value() == 1,
           "Fuel production must include both the unit sold and the unit burned");
+
+    Product anchor;
+    anchor.candidate_area = area.name;
+    anchor.name = "anchored_a";
+    anchor.value = 1;
+    anchor.production_time = 60;
+    Product sibling = anchor;
+    sibling.name = "anchored_b";
+    std::vector<Product> anchored{anchor, sibling};
+    BlueprintLayout corner_a, corner_b;
+    corner_a.fixed_area = corner_b.fixed_area = area.name;
+    corner_a.bounding_width = corner_b.bounding_width = 8;
+    corner_a.bounding_height = corner_b.bounding_height = 8;
+    const auto occupy = [](int x, int y)
+    {
+        PlacedBlueprintEntity entity;
+        entity.x = x;
+        entity.y = y;
+        entity.width = entity.height = 1;
+        return entity;
+    };
+    corner_a.entities = {occupy(0, 0), occupy(7, 7)};
+    corner_b.entities = {occupy(0, 7), occupy(7, 0)};
+    Solver tile_packing(anchored, resources, areas, fuels, powers, region);
+    tile_packing.set_render_layouts(false);
+    tile_packing.set_blueprint_layouts(
+        {{anchor.layout_key(), corner_a}, {sibling.layout_key(), corner_b}});
+    check(tile_packing.solve() && tile_packing.objective_value() == 2,
+          "Anchored layouts can share a bounding box when their occupied tiles are disjoint");
+    corner_b.entities.push_back(occupy(0, 0));
+    tile_packing.set_blueprint_layouts(
+        {{anchor.layout_key(), corner_a}, {sibling.layout_key(), corner_b}});
+    check(tile_packing.solve() && tile_packing.objective_value() == 1,
+          "Anchored layouts cannot share an occupied extraction or route tile");
+
+    corner_b.entities.pop_back();
+    areas[0].depot_bus = {{"log_hongs_bus_source", 1, 0, 0, 1, 1}};
+    corner_a.conveyor_cells[{1, 0}] = CONV_WEST | CONV_EAST;
+    corner_a.conveyor_paths = {{{0, 0}, {1, 0}, {2, 0}}};
+    corner_a.path_phases = {MaterialPhase::Gas};
+    const auto solve_over_depot = [&]
+    {
+        tile_packing.set_blueprint_layouts(
+            {{anchor.layout_key(), corner_a}, {sibling.layout_key(), corner_b}});
+        check(tile_packing.solve(), "Regional Depot Bus fixture must solve");
+        return tile_packing.objective_value();
+    };
+    check(solve_over_depot() == 2, "Regional packing allows a pipe above a fixed Depot Bus");
+    corner_a.path_phases.front() = MaterialPhase::Solid;
+    check(solve_over_depot() == 1, "Regional packing rejects a belt on a fixed Depot Bus");
+    corner_a.path_phases.front() = MaterialPhase::Liquid;
+    corner_a.entities.push_back(occupy(1, 0));
+    check(solve_over_depot() == 1, "Regional packing rejects a facility on a fixed Depot Bus");
+    corner_a.entities.pop_back();
+    areas[0].depot_limits = {{"log_hongs_bus_source", 1}, {"unloader", 2}};
+    areas[0].area_facilities["unloader"] = 1;
+    powers["unloader"] = 0;
+    for (auto &candidate : anchored)
+        candidate.factory_facilities["unloader"] = 1;
+    check(solve_over_depot() == 1, "Installed and planned unloaders share the area cap");
+    areas[0].depot_limits["unloader"] = 3;
+    check(solve_over_depot() == 2, "Two factories may share the same fixed Depot Bus Port");
+    areas[0].depot_limits["log_hongs_bus_source"] = 0;
+    check(!tile_packing.solve() && tile_packing.status() == "INFEASIBLE",
+          "Regional solving rejects already installed Depot Bus pieces above the area cap");
 }
 
 void regional_depot_plant_supply()
@@ -834,13 +906,11 @@ void regional_depot_plant_supply()
     consumer.name = "product";
     consumer.value = 1;
     consumer.production_time = 60;
-    consumer.factory_width = consumer.factory_height = consumer.factory_depot = 4;
     consumer.depot_plant_rates["crop"] = 50;
     consumer.factory_facilities["consumer"] = 1;
     Product crop;
     crop.name = "crop";
     crop.production_time = 2;
-    crop.factory_width = crop.factory_height = 4;
     crop.internal_supply_only = true;
     crop.factory_facilities["grower"] = 1;
     std::vector<Product> products{consumer, crop};
@@ -861,7 +931,7 @@ void regional_depot_plant_supply()
     loop.depot_length = 0;
     loop.output_per_minute = 30;
     const std::map<std::string, BlueprintLayout> layouts{{"product", factory}, {"crop", loop}};
-    const std::vector<Mineral> minerals;
+    std::vector<Mineral> minerals{{"ore", 30}};
     const std::vector<Fuel> fuels;
     const std::map<std::string, double> powers{{"consumer", 1}, {"grower", 2}};
     Region region;
@@ -889,6 +959,13 @@ void regional_depot_plant_supply()
     areas[1].pac_width = 4;
     region.storage = 5760;
     check(solve() == 2, "Two factories that need 15/min each must be able to share one loop");
+
+    products[0].depot_plant_rates.clear();
+    products[0].depot_intermediate_rates["crop"] = 30;
+    products[1].mineral_consumption["ore"] = 1;
+    check(solve() == 1, "A Depot intermediate supplier feeds an installed consumer");
+    minerals.front().limit = 29;
+    check(solve() == 0, "Depot intermediate production consumes ore even without sales");
 }
 
 void blueprint(const Dataset &fixture)
@@ -933,6 +1010,388 @@ void blueprint(const Dataset &fixture)
               "Conveyor outside blueprint");
     }
 }
+
+void wuling(const std::filesystem::path &root)
+{
+    const auto reference = Dataset::load(root / "data/wuling");
+    check(reference.item_name("item_copper_ore") == "cuprium_ore" &&
+              reference.item_name("item_copper_cmpt") == "cuprium_part" &&
+              reference.item_name("pyrrolite_part") == "pyrrolite_part",
+          "Wuling accepts upstream item IDs alongside the new planner names");
+    const auto yinglung = std::find_if(reference.areas.begin(), reference.areas.end(),
+                                       [](const Area &area) { return area.name == "yinglung_pass"; });
+    check(yinglung != reference.areas.end(), "Yinglung Pass is part of the reference dataset");
+    double yinglung_xiragen = 0;
+    for (const auto &area : reference.areas)
+        for (const auto &source : area.sources)
+        {
+            if (source.item == "item_liquid_acid")
+                check(area.name == "yinglung_pass" || area.name == "marker_stone",
+                      "Only Yinglung Pass and Marker Stone receive external acid");
+            if (source.item == "item_gas_xiranite" && area.name == "yinglung_pass")
+                yinglung_xiragen += source.limit;
+        }
+    check(yinglung_xiragen == 150, "Both external Xiragen lines feed Yinglung Pass");
+    const RecipeGraph yinglung_graph(reference.facilities, reference.region.resources, true,
+                                     &*yinglung);
+    const auto pyrrolite_assembly = yinglung_graph.plan_target(
+        "pyrrolite_part", {}, false, false, yinglung_graph.depot_inputs_for("pyrrolite_part"));
+    check(pyrrolite_assembly.target_rate * 60 == 6 &&
+              pyrrolite_assembly.depot_intermediates.count("hetonite"),
+          "Yinglung's imported gas and local acid support full-speed Pyrrolite assembly");
+
+    auto wide_supply = reference.areas.front();
+    for (const auto &source : yinglung->sources)
+        if (source.item == "item_liquid_acid" || source.conduit_connection == "north_wuling_xiragen")
+            wide_supply.sources.push_back(source);
+    const RecipeGraph reference_graph(reference.facilities, reference.region.resources, true,
+                                      &wide_supply);
+    const auto battery_plan = reference_graph.plan_target("sc_wuling_battery", {}, false, true);
+    check(battery_plan.target_rate * 60 == 6 && battery_plan.coproduct_loader &&
+              battery_plan.coproduct_rates.at("cuprium") > 0,
+          "Full-rate SC Wuling Battery planning can send its surplus Cuprium to the Depot");
+    const auto pyrrolite = reference_graph.plan_target("pyrrolite_part", {}, false, true);
+    const auto &unloader = reference_graph.facility("unloader");
+    const auto &loader = reference_graph.facility("loader_1");
+    const auto assembly = reference_graph.plan_target("hetonite_part", {}, false, false,
+                                                      {"cuprium", "separator_core"});
+    check(assembly.target_rate * 60 == 6 && assembly.depot_intermediates.size() == 2 &&
+              !assembly.external_rates.count("cuprium_ore"),
+          "Hetonite assembly can receive both intermediates instead of refining ore");
+    const auto intermediate = reference_graph.plan_target("hetonite", {}, false, false,
+                                                          {"cuprium", "separator_core"});
+    check(intermediate.target_rate * 60 == 30 &&
+              intermediate.final_recipe->id == "liquid_transmuter_2_solid_copper_enr_1",
+          "Equal output Depot recipes prefer the direct gas conversion");
+    const auto refinery_plan = reference_graph.plan_target("cuprium", {}, false, false, {}, 2);
+    const auto refinery_network = build_factory_network(refinery_plan, "cuprium", loader, unloader);
+    check(refinery_plan.target_rate * 60 == 60 &&
+              std::count_if(refinery_network.entities.begin(), refinery_network.entities.end(),
+                            [&](const FactoryEntity &entity) { return entity.type == loader.name; }) ==
+                  2,
+          "Two full-speed refineries send their output through separate Depot Loaders");
+    auto pyrrolite_network = build_factory_network(
+        pyrrolite, "pyrrolite_part", reference_graph.facility("protocol_stash"), unloader);
+    const int handoff_loader = static_cast<int>(pyrrolite_network.entities.size());
+    check(transfer_depot_intermediate(pyrrolite_network, loader, unloader),
+          "A mixed production network can use the Depot for an internal handoff");
+    const auto &received = pyrrolite_network.streams.back();
+    check(pyrrolite_network.entities[handoff_loader].type == "loader_1" &&
+              pyrrolite_network.entities[received.src_entity].is_unloader &&
+              pyrrolite_network.entities[handoff_loader].input_rates.at(received.item) ==
+                  received.rate,
+          "A Depot handoff must return exactly the unloaded intermediate flow");
+
+    BlueprintLayout crossing;
+    const auto terminal = [](int x, int y, bool input, TransportMedium type, int dx, int dy)
+    {
+        PlacedBlueprintEntity entity;
+        entity.x = x;
+        entity.y = y;
+        entity.width = entity.height = 1;
+        entity.ports.push_back({x, y, input, dx, dy, type, {}});
+        return entity;
+    };
+    BlueprintLayout adjacent;
+    adjacent.entities = {terminal(0, 0, false, TransportMedium::Pipe, 1, 0),
+                         terminal(1, 0, true, TransportMedium::Pipe, -1, 0)};
+    std::vector<StreamLink> adjacent_links{{0, 0, 1, 0, "gas", 0.1, {}, MaterialPhase::Gas}};
+    check(!route_conveyors(adjacent, adjacent_links, 2, 1).feasible,
+          "Adjacent machines normally need a pipe tile");
+    adjacent.entities.front().type = "log_pipe_conditioner";
+    check(route_conveyors(adjacent, adjacent_links, 2, 1).feasible &&
+              adjacent.conveyor_cells.empty() && adjacent.conveyor_paths.front().size() == 2,
+          "A pipe control port docks directly to a facing pipe port");
+
+    crossing.entities = {terminal(0, 3, false, TransportMedium::Solid, 1, 0),
+                         terminal(6, 3, true, TransportMedium::Solid, -1, 0),
+                         terminal(3, 0, false, TransportMedium::Pipe, 0, 1),
+                         terminal(3, 6, true, TransportMedium::Pipe, 0, -1)};
+    std::vector<StreamLink> crossing_links{{0, 0, 1, 0, "ore", 0.5},
+                                           {2, 0, 3, 0, "water", 0.5, {}, MaterialPhase::Liquid}};
+    check(!route_conveyors(crossing, crossing_links, 7, 7).feasible,
+          "Mixed crossings require an explicit area setting");
+    check(route_conveyors(crossing, crossing_links, 7, 7,
+                          std::chrono::steady_clock::time_point::max(), true, true)
+                  .feasible &&
+              crossing.pipe_belt_crossings.size() == 1,
+          "A supported elevated pipe can cross a straight belt");
+
+    BlueprintLayout over_depot;
+    over_depot.depot_bus = {{"log_hongs_bus", 1, 0, 0, 1, 1}};
+    over_depot.entities = {terminal(0, 0, false, TransportMedium::Pipe, 1, 0),
+                           terminal(3, 0, true, TransportMedium::Pipe, -1, 0)};
+    std::vector<StreamLink> depot_link{{0, 0, 1, 0, "feed", 0.1, {}, MaterialPhase::Gas}};
+    for (const auto phase : {MaterialPhase::Gas, MaterialPhase::Liquid})
+    {
+        depot_link.front().phase = phase;
+        check(route_conveyors(over_depot, depot_link, 4, 1).feasible &&
+                  over_depot.conveyor_cells.count({1, 0}),
+              "Gas and liquid can route above a Depot Bus tile at a port approach");
+    }
+    over_depot.blocked_tiles = {{2, 0}};
+    check(!route_conveyors(over_depot, depot_link, 4, 1).feasible,
+          "Other fixed infrastructure still blocks overhead pipes");
+    over_depot.blocked_tiles.clear();
+    depot_link.front().phase = MaterialPhase::Solid;
+    for (auto &entity : over_depot.entities)
+        entity.ports.front().type = TransportMedium::Solid;
+    check(!route_conveyors(over_depot, depot_link, 4, 1).feasible,
+          "A Depot Bus tile blocks a solid belt");
+
+    auto data = Dataset::load(root / "tests/fixtures/wuling");
+    auto &area = data.areas.front();
+    check(data.products.size() == 12 && area.depot_bus.size() == 3,
+          "Load Wuling offers and connected Depot Bus pieces");
+    check(area.depot_limits.at("log_hongs_bus") == 2 &&
+              area.installed_facility_count("log_hongs_bus") == 2,
+          "Read area Depot limits and count installed bus sections");
+    auto over_limit = area;
+    over_limit.depot_limits["log_hongs_bus"] = 1;
+    rejects([&] { validate_area_installations(over_limit, data.facilities); }, "Depot limit exceeded");
+    auto disconnected = area;
+    disconnected.depot_bus[1].x = 25;
+    rejects([&] { validate_area_installations(disconnected, data.facilities); }, "disconnected");
+
+    BlueprintOptions options;
+    options.local_area = &area;
+    options.automatic_recipes = true;
+    BlueprintSolver solver(data.facilities, data.region.resources, data.areas, options);
+    Product copper;
+    copper.name = "cuprium_part";
+    copper.candidate_area = area.name;
+    copper.value = 1;
+    BlueprintLayout layout;
+    check(solver.solve(copper, layout) && layout.output_per_minute == 30,
+          "Route full-speed Cuprium Part with water and sewage");
+    check(layout.fixed_area == area.name &&
+              std::count(layout.path_phases.begin(), layout.path_phases.end(),
+                         MaterialPhase::Liquid) == 2,
+          "Wuling layout must include both physical liquid routes");
+    const auto matches_depot = [](const BlueprintLayout &blueprint, const Area &host)
+    {
+        return blueprint.depot_bus.size() == host.depot_bus.size() &&
+               std::equal(blueprint.depot_bus.begin(), blueprint.depot_bus.end(), host.depot_bus.begin(),
+                          [&](const DepotBusPiece &local, const DepotBusPiece &fixed)
+        {
+            return local.facility == fixed.facility && local.width == fixed.width &&
+                   local.height == fixed.height && local.rotation == fixed.rotation &&
+                   local.x + blueprint.area_origin.first == fixed.x &&
+                   local.y + blueprint.area_origin.second == fixed.y;
+        });
+    };
+    check(matches_depot(layout, area), "Wuling blueprints retain the fixed Depot Bus facility geometry");
+    check(std::any_of(layout.entities.begin(), layout.entities.end(), [](const auto &entity)
+                      { return entity.type == "power_diffuser_2" && entity.code == "XP"; }) &&
+              std::all_of(layout.entities.begin(), layout.entities.end(), [](const auto &entity)
+                          {
+                              return entity.type != "power_diffuser_1" &&
+                                     entity.code == uppercase_facility_code(entity.code);
+                          }),
+          "Wuling uses Xiranite Pylons and uppercase facility codes");
+    BlueprintLayout reused;
+    check(solver.solve(copper, reused, true) && reused.fixed_area == area.name &&
+              reused.area_origin == layout.area_origin && reused.path_phases == layout.path_phases,
+          "A cached Wuling route must keep its source geometry and transport media");
+    auto shifted = area;
+    shifted.name = "shifted";
+    shifted.pac_width += 3;
+    for (auto &piece : shifted.depot_bus)
+        piece.x += 3;
+    for (auto &source : shifted.sources)
+        source.x += 3;
+    shifted.rebuilding_port->x += 3;
+    auto shifted_options = options;
+    shifted_options.local_area = &shifted;
+    BlueprintSolver shifted_solver(data.facilities, data.region.resources, data.areas,
+                                   shifted_options, &solver);
+    auto shifted_copper = copper;
+    shifted_copper.candidate_area = shifted.name;
+    check(shifted_solver.solve(shifted_copper, reused, true) &&
+              reused.fixed_area == shifted.name &&
+              reused.area_origin.first == layout.area_origin.first + 3 &&
+              reused.area_origin.second == layout.area_origin.second &&
+              reused.conveyor_paths == layout.conveyor_paths && matches_depot(reused, shifted),
+          "Reuse one Wuling route at a translated set of physical connections");
+    auto shifted_bus = shifted;
+    shifted_bus.name = "misaligned";
+    shifted_bus.pac_height += 8;
+    for (auto &piece : shifted_bus.depot_bus)
+        piece.y += 8;
+    shifted_options.local_area = &shifted_bus;
+    BlueprintSolver misaligned_solver(data.facilities, data.region.resources, data.areas,
+                                      shifted_options, &solver);
+    check(!misaligned_solver.solve(shifted_copper, reused, true),
+          "Matching supply rates do not make a misaligned Depot Bus compatible");
+    auto alternative_facilities = data.facilities;
+    for (auto &facility : alternative_facilities)
+    {
+        const auto refinery = std::find_if(facility.recipes.begin(), facility.recipes.end(),
+                                           [](const Recipe &recipe)
+                                           { return recipe.id == "furnance_copper_nugget_1"; });
+        if (refinery == facility.recipes.end())
+            continue;
+        auto alternative = *refinery;
+        alternative.id = alternative.name = "alternate_cuprium_feed";
+        for (auto &ingredient : alternative.ingredients)
+            if (ingredient.item == "cuprium_ore")
+                ingredient.item = "item_carbon_mtl";
+        facility.recipes.push_back(std::move(alternative));
+    }
+    BlueprintSolver alternatives(alternative_facilities, data.region.resources, data.areas,
+                                 options, &solver);
+    auto first = copper;
+    check(alternatives.solve(first, reused), "Route the primary Cuprium recipe network");
+    const auto variants = alternatives.solve_alternatives(first);
+    check(!variants.empty() && variants.front().second.output_per_minute == 30 &&
+              first.mineral_consumption != variants.front().first.mineral_consumption &&
+              variants.front().first.layout_key() != first.layout_key(),
+          "Retain a full-speed blueprint with a different upstream recipe and mineral bill");
+    const auto pump = std::find_if(layout.entities.begin(), layout.entities.end(),
+                                   [](const auto &entity) { return entity.type == "pump_1"; });
+    check(pump != layout.entities.end() && pump->x + layout.area_origin.first == 1 &&
+              pump->y + layout.area_origin.second == 15,
+          "The routed fluid pump must use the configured extraction tile");
+    check(copper.factory_facilities.at("liquid_cleaner_1") == 1,
+          "The refinery must route its co-product to a treatment facility");
+    rejects([&] { enkad_blueprint(layout, data.facilities); }, "does not support pipes");
+    auto depot_output = area;
+    depot_output.output_to_depot_bus = true;
+    auto depot_options = options;
+    depot_options.local_area = &depot_output;
+    BlueprintSolver depot_solver(data.facilities, data.region.resources, data.areas, depot_options);
+    auto depot_product = copper;
+    BlueprintLayout depot_layout;
+    check(depot_solver.solve(depot_product, depot_layout) &&
+              depot_product.factory_facilities.count("loader_1") &&
+              depot_layout.depot_length > layout.depot_length,
+          "A depot-loader output occupies an additional physical attachment");
+    Product sandleaf;
+    sandleaf.name = "sandleaf";
+    sandleaf.internal_supply_only = true;
+    check(solver.solve(sandleaf, depot_layout) && depot_layout.output_per_minute == 30 &&
+              sandleaf.factory_facilities.count("loader_1"),
+          "A dry Wuling crop module routes its harvest to a bus-mounted Depot Loader");
+
+    std::map<std::string, double> powers;
+    for (const auto &facility : data.facilities)
+        powers[facility.name] = facility.power;
+    const std::vector<Product> candidates{copper};
+    Solver regional(candidates, data.region.resources, data.areas, data.fuels, powers, data.region);
+    regional.set_render_layouts(false);
+    regional.set_blueprint_layouts({{copper.layout_key(), layout}});
+    check(regional.solve() && regional.objective_value() > 0 &&
+              regional.objective_value() <= layout.output_per_minute,
+          "A fixed extraction site cannot be packed twice");
+
+    Product delivery = copper;
+    delivery.rebuilding = true;
+    delivery.value = 0;
+    BlueprintLayout rebuilding;
+    check(solver.solve(delivery, rebuilding) &&
+              delivery.factory_facilities.at("wonder_supply_port_1") == 1,
+          "Route a dedicated rebuilding delivery to its configured port");
+
+    auto select_final = [&](const std::string &item, const std::string &id)
+    {
+        auto selected = data.facilities;
+        for (auto &facility : selected)
+            facility.recipes.erase(std::remove_if(facility.recipes.begin(), facility.recipes.end(),
+                                                  [&](const Recipe &recipe)
+                                                  {
+                                                      return recipe.id != id &&
+                                                             std::any_of(
+                                                                 recipe.products.begin(),
+                                                                 recipe.products.end(),
+                                                                 [&](const RecipeProduct &output)
+                                                                 { return output.item == item; });
+                                                  }),
+                                   facility.recipes.end());
+        return selected;
+    };
+    const std::string xiranite = "xiranite";
+    auto stable = select_final(xiranite, "xiranite_oven_xiranite_powder_2");
+    RecipeGraph stable_graph(stable, data.region.resources, true, &area);
+    const auto plan = stable_graph.plan_target(xiranite);
+    check(std::abs(plan.external_rates.at("item_gas_inert") - 0.1) < 1e-8,
+          "The Stable environment needs a continuous gas feed");
+    const auto network = build_factory_network(
+        plan, xiranite, stable_graph.facility("protocol_stash"), stable_graph.facility("unloader"));
+    const auto &forge = network.entities.at(network.root_entity_id);
+    check(forge.climate_provider >= 0 &&
+              network.entities[forge.climate_provider].type == "vaporizer_1",
+          "Climate-dependent recipes must reach a physically placed disperser");
+    BlueprintSolver climate_solver(stable, data.region.resources, data.areas, options);
+    Product stable_product;
+    stable_product.name = xiranite;
+    BlueprintLayout climate_layout;
+    check(climate_solver.solve(stable_product, climate_layout) &&
+              climate_layout.output_per_minute == 30,
+          "Physically route full-speed Stable Xiranite");
+    const auto disperser =
+        std::find_if(climate_layout.entities.begin(), climate_layout.entities.end(),
+                     [](const auto &entity) { return entity.type == "vaporizer_1"; });
+    const auto placed_forge =
+        std::find_if(climate_layout.entities.begin(), climate_layout.entities.end(),
+                     [](const auto &entity) { return entity.type == "xiranite_oven_1"; });
+    check(disperser != climate_layout.entities.end() &&
+              placed_forge != climate_layout.entities.end() &&
+              placed_forge->x >= disperser->x - 7 && placed_forge->y >= disperser->y - 7 &&
+              placed_forge->x + placed_forge->width <= disperser->x + disperser->width + 7 &&
+              placed_forge->y + placed_forge->height <= disperser->y + disperser->height + 7,
+          "The entire forge footprint is inside the configured gaseous environment");
+    auto no_climate = area;
+    no_climate.climates.clear();
+    RecipeGraph unavailable(stable, data.region.resources, true, &no_climate);
+    rejects([&] { unavailable.plan_target(xiranite); }, "missing climate configuration");
+
+    auto activated = select_final(xiranite, "liquid_transmuter_2_solid_xiranite_powder_1");
+    RecipeGraph gas_graph(activated, data.region.resources, true, &area);
+    const auto activation_plan = gas_graph.plan_target(xiranite);
+    check(std::abs(activation_plan.external_rates.at("item_gas_xiranite") - 0.6) < 1e-8,
+          "Activation must add six gas per minute to ordinary recipe consumption");
+    const auto gas_network =
+        build_factory_network(activation_plan, xiranite, gas_graph.facility("protocol_stash"),
+                              gas_graph.facility("unloader"));
+    const auto &transmuter = gas_network.entities.at(gas_network.root_entity_id);
+    check(std::any_of(gas_network.streams.begin(), gas_network.streams.end(),
+                      [&](const StreamLink &link)
+                      {
+                          return link.dst_entity == transmuter.id &&
+                                 link.dst_port_idx == transmuter.activation_port &&
+                                 link.phase == MaterialPhase::Gas &&
+                                 std::abs(link.rate - 0.1) < 1e-8;
+                      }),
+          "Activation uses its dedicated gas port and exact feed");
+    auto limited = area;
+    limited.sources.erase(limited.sources.begin() + 2);
+    RecipeGraph insufficient(activated, data.region.resources, true, &limited);
+    rejects([&] { insufficient.plan_target(xiranite); }, "Infeasible production balance");
+
+    RecipeGraph crops(data.facilities, data.region.resources, true, &area);
+    const auto crop_plan = crops.plan_target("jincao");
+    check(std::abs(crop_plan.target_rate - 0.5) < 1e-8 &&
+              std::abs(crop_plan.external_rates.at("item_liquid_water") - 0.5) < 1e-8 &&
+              !crop_plan.startup_stock.empty(),
+          "Hydroponic Jincao provides net output after recycling one flower per seed");
+    RecipeGraph drink_graph(data.facilities, reference.region.resources, true, &area);
+    const auto drink_plan = drink_graph.plan_target("jincao_drink", {}, true);
+    check(drink_plan.depot_plants.count("jincao") &&
+              std::none_of(drink_plan.steps.begin(), drink_plan.steps.end(), [](const auto &step)
+                           { return step.facility->name == "planting_unit"; }),
+          "Wuling crop consumers can import Jincao through the Depot");
+
+    const auto array_plan = crops.plan_target("item_copper_enr_heng");
+    const auto array_network =
+        build_factory_network(array_plan, "item_copper_enr_heng", crops.facility("protocol_stash"),
+                              crops.facility("unloader"));
+    check(array_network.entities[array_network.root_entity_id].type == "array_belt" &&
+              std::count_if(array_network.entities.begin(), array_network.entities.end(),
+                            [](const auto &entity) { return entity.projection != nullptr; }) == 2,
+          "An Equilibrium Array uses overlapping L and T projections on a belt tile");
+}
+
+
 
 void depot_plant_blueprints(const Dataset &data)
 {
@@ -1060,6 +1519,8 @@ int main(int argc, char **argv)
         regional_model();
         regional_depot_plant_supply();
         blueprint(fixture);
+        wuling(root);
+
         narrow_row_expansion(fixture);
         row_expansion_ports_and_plants(imported);
         depot_plant_blueprints(imported);

@@ -1,4 +1,5 @@
 #include "aic-planner/blueprint/blueprint_compactor.hpp"
+#include "aic-planner/blueprint/conveyor_router.hpp"
 #include <algorithm>
 #include <array>
 #include <set>

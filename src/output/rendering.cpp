@@ -1,6 +1,8 @@
 #include "aic-planner/blueprint/blueprint_layout.hpp"
+#include "aic-planner/production/production_network.hpp"
 #include "aic-planner/regional/solver.hpp"
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <iomanip>
 #include <iostream>
@@ -9,9 +11,76 @@
 namespace aic
 {
 using namespace operations_research::sat;
+
+void ProductionPlan::print(std::ostream &out, const std::string &target) const
+{
+    out << "\nRECIPE GRAPH: " << target << " (" << target_rate * 60 << " items/min)\n";
+    for (const auto &[item, rate] : external_rates)
+        out << (depot_intermediates.count(item) ? "  Depot supply " : "  Supply ") << item
+            << " at " << rate * 60 << " units/min\n";
+
+    for (const auto &step : steps)
+    {
+        const auto &recipe = *step.recipe;
+        const auto write_materials = [&](const auto &materials)
+        {
+            if (materials.empty())
+                out << "(none)";
+            const char *separator = "";
+            for (const auto &material : materials)
+            {
+                out << separator << material.amount << " " << material.item;
+                separator = " + ";
+            }
+        };
+        out << "  ";
+        write_materials(recipe.ingredients);
+        out << " -> " << (recipe.id.empty() ? recipe.name : recipe.id) << " -> ";
+        write_materials(recipe.products);
+        out << " (" << step.instances << " x " << step.facility->name << ", "
+            << step.cycles_per_second * 60 << " cycles/min";
+        if (recipe.environment != 0)
+            out << ", environment " << recipe.environment;
+        out << ")\n";
+    }
+
+    for (const auto &[item, rate] : coproduct_rates)
+        out << "  To Depot " << item << " at " << rate * 60 << " units/min\n";
+    for (const auto &[item, treatment] : disposal)
+        out << "  Treat " << item << " at " << treatment.second * 60 << " units/min in "
+            << treatment.first->name << '\n';
+    out.flush();
+}
+
+void FactoryNetwork::print(std::ostream &out, const std::string &target) const
+{
+    out << "\nPRODUCTION NETWORK: " << target << " (" << entities.size() << " facilities, "
+        << streams.size() << " streams)\n";
+    for (const auto &entity : entities)
+    {
+        out << "  [" << entity.id << "] " << entity.name;
+        if (entity.recipe)
+        {
+            const auto &recipe = *entity.recipe;
+            out << " (" << (recipe.id.empty() ? recipe.name : recipe.id) << ")";
+        }
+        out << '\n';
+    }
+    for (const auto &stream : streams)
+    {
+        const auto phase = stream.phase == MaterialPhase::Gas      ? "gas"
+                           : stream.phase == MaterialPhase::Liquid ? "liquid"
+                                                                    : "solid";
+        out << "  [" << stream.src_entity << "] out " << stream.src_port_idx << " -> ["
+            << stream.dst_entity << "] in " << stream.dst_port_idx << " | " << stream.item
+            << " at " << stream.rate * 60 << " units/min (" << phase << ")\n";
+    }
+    out.flush();
+}
+
 int get_facility_color(const std::string &type)
 {
-    if (type == "power_diffuser_1")
+    if (type == "power_diffuser_1" || type == "power_diffuser_2")
         return 226;
     if (type == "unloader")
     {
@@ -105,6 +174,8 @@ std::string get_facility_code(const std::string &type, int instance_idx = 0)
 {
     if (type == "power_diffuser_1")
         return "EP";
+    if (type == "power_diffuser_2")
+        return "XP";
     if (type == "unloader")
         return "U" + std::to_string(instance_idx + 1);
     if (type == "splitter")
@@ -137,6 +208,13 @@ std::string get_facility_code(const std::string &type, int instance_idx = 0)
     return "XX";
 }
 
+std::string uppercase_facility_code(std::string code)
+{
+    for (char &character : code)
+        character = static_cast<char>(std::toupper(static_cast<unsigned char>(character)));
+    return code;
+}
+
 // A terminal cell is two columns wide. Spread longer facility codes across its footprint.
 static std::string facility_label_cell(const std::string &code, int width, int column)
 {
@@ -152,6 +230,46 @@ static std::string facility_label_cell(const std::string &code, int width, int c
     }
     return text;
 }
+
+namespace
+{
+using Cell = std::pair<int, int>;
+
+struct CellInfo
+{
+    int bg = -1;
+    int fg = 16;
+    std::string text = " ·";
+};
+
+const char *depot_code(const DepotBusPiece &piece)
+{
+    return piece.facility == "log_hongs_bus_source" ? "DP" : "DB";
+}
+
+void stamp_depot_piece(const DepotBusPiece &piece, std::map<Cell, CellInfo> &grid,
+                       std::set<Cell> &depot_tiles)
+{
+    for (int dy = 0; dy < piece.height; ++dy)
+        for (int dx = 0; dx < piece.width; ++dx)
+        {
+            const auto cell = std::make_pair(piece.x + dx, piece.y + dy);
+            depot_tiles.insert(cell);
+            grid[cell] = {220, 16, dy == piece.height / 2
+                                       ? facility_label_cell(depot_code(piece), piece.width, dx)
+                                       : "  "};
+        }
+}
+
+void print_depot_piece(const DepotBusPiece &piece)
+{
+    std::cout << "  [" << depot_code(piece) << "] "
+              << (piece.facility == "log_hongs_bus_source" ? "Depot Bus Port" : "Depot Bus Section")
+              << " | Size: " << piece.width << 'x' << piece.height
+              << " | Rot: " << piece.rotation << "°"
+              << " | Pos: (" << piece.x << ',' << piece.y << ") | Shared area facility\n";
+}
+} // namespace
 
 void BlueprintLayout::print() const
 {
@@ -174,6 +292,18 @@ void BlueprintLayout::print() const
         min_y = std::min(min_y, cell.second);
         max_y = std::max(max_y, cell.second);
     }
+    std::vector<const DepotBusPiece *> visible_depot_bus;
+    for (const auto &piece : depot_bus)
+        if (piece.x <= max_x + 1 && piece.x + piece.width >= min_x &&
+            piece.y <= max_y + 1 && piece.y + piece.height >= min_y)
+            visible_depot_bus.push_back(&piece);
+    for (const auto *piece : visible_depot_bus)
+    {
+        min_x = std::min(min_x, piece->x);
+        max_x = std::max(max_x, piece->x + piece->width - 1);
+        min_y = std::min(min_y, piece->y);
+        max_y = std::max(max_y, piece->y + piece->height - 1);
+    }
 
     std::cout << "\n\033[1;36m================================================="
                  "===============================\033[0m\n";
@@ -185,14 +315,23 @@ void BlueprintLayout::print() const
                  "=============================\033[0m\n\n";
 
     std::cout << "  Net output: " << output_per_minute << " items/min\n";
+    for (const auto &[item, rate] : coproducts_per_minute)
+        std::cout << "  To Depot: " << item << " at " << rate << " items/min\n";
+    if (!fixed_area.empty())
+        std::cout << "  Area: " << fixed_area << " at (" << area_origin.first << ", "
+                  << area_origin.second << ")\n";
+    const auto pipes =
+        std::count_if(path_phases.begin(), path_phases.end(),
+                      [](MaterialPhase phase) { return phase != MaterialPhase::Solid; });
+    if (pipes)
+        std::cout << "  Pipe routes: " << pipes << "\n";
+    if (!pipe_belt_crossings.empty())
+        std::cout << "  Elevated pipe/belt crossings: " << pipe_belt_crossings.size() << "\n";
 
-    struct CellInfo
-    {
-        int bg = -1;
-        int fg = 16;
-        std::string text = " ·";
-    };
-    std::map<std::pair<int, int>, CellInfo> grid;
+    std::map<Cell, CellInfo> grid;
+    std::set<Cell> depot_tiles;
+    for (const auto *piece : visible_depot_bus)
+        stamp_depot_piece(*piece, grid, depot_tiles);
 
     for (const auto &e : entities)
     {
@@ -270,16 +409,17 @@ void BlueprintLayout::print() const
         }
     }
 
-    // Place conveyors on empty cells
+    // Keep the Depot Bus background visible below pipes.
     for (const auto &[cell, mask] : conveyor_cells)
     {
         int cx = cell.first;
         int cy = cell.second;
-        if (grid.count({cx, cy}))
+        const bool over_depot = depot_tiles.count(cell);
+        if (!over_depot && grid.count(cell))
             continue; // Entity footprint takes precedence
 
         CellInfo ci;
-        ci.bg = -1;
+        ci.bg = over_depot ? grid.at(cell).bg : -1;
 
         std::string item = "";
         auto it_item = conveyor_items.find(cell);
@@ -338,7 +478,7 @@ void BlueprintLayout::print() const
     bool has_depot_at_top = false;
     for (const auto &e : entities)
     {
-        if (e.is_unloader && e.y + e.height - 1 == max_y)
+        if (fixed_area.empty() && e.is_unloader && e.y + e.height - 1 == max_y)
             has_depot_at_top = true;
     }
     if (has_depot_at_top)
@@ -350,13 +490,15 @@ void BlueprintLayout::print() const
     }
 
     // X-axis header
-    if (max_x >= 10)
+    if (min_x < 0 || max_x >= 10)
     {
         std::cout << "        ";
         for (int x = min_x; x <= max_x; ++x)
         {
             int t = x / 10;
-            if (t > 0)
+            if (x < 0)
+                std::cout << std::setw(2) << (t == 0 ? "-" : std::to_string(t));
+            else if (t > 0)
                 std::cout << " " << t;
             else
                 std::cout << "  ";
@@ -366,7 +508,7 @@ void BlueprintLayout::print() const
     std::cout << "        ";
     for (int x = min_x; x <= max_x; ++x)
     {
-        std::cout << " " << (x % 10);
+        std::cout << " " << std::abs(x % 10);
     }
     std::cout << "\n";
 
@@ -415,7 +557,7 @@ void BlueprintLayout::print() const
     std::cout << "        ";
     for (int x = min_x; x <= max_x; ++x)
     {
-        std::cout << " " << (x % 10);
+        std::cout << " " << std::abs(x % 10);
     }
     std::cout << "\n";
 
@@ -429,7 +571,8 @@ void BlueprintLayout::print() const
     {
         std::cout << "  \033[48;5;" << e.color_code << "m  \033[0m "
                   << "\033[1m[" << std::left << std::setw(2) << e.code << "]\033[0m " << std::left
-                  << std::setw(26) << e.name << " | Size: " << std::setw(4)
+                  << std::setw(26) << (e.type == "power_diffuser_2" ? "Xiranite Pylon" : e.name)
+                  << " | Size: " << std::setw(4)
                   << (std::to_string(e.width) + "x" + std::to_string(e.height))
                   << " | Rot: " << std::right << std::setw(3) << e.rotation << "°"
                   << " | Pos: (" << std::setw(2) << e.x << "," << std::setw(2) << e.y << ")";
@@ -439,11 +582,18 @@ void BlueprintLayout::print() const
         }
         if (!e.seed_loop.empty())
             std::cout << " | Seed loop: " << e.seed_loop;
+        if (!e.operating_mode.empty())
+            std::cout << " | Mode: " << e.operating_mode;
         if (!e.recipe_name.empty())
             std::cout << " | Recipe: " << e.recipe_name
                       << " | Utilization: " << std::round(e.utilization * 100) << '%';
         std::cout << "\n";
     }
+    for (const auto *piece : visible_depot_bus)
+        print_depot_piece(*piece);
+    if (std::any_of(conveyor_cells.begin(), conveyor_cells.end(),
+                    [&](const auto &entry) { return depot_tiles.count(entry.first); }))
+        std::cout << "  Colored routes on the Depot Bus background are overhead pipes.\n";
     if (!startup_items.empty())
     {
         std::cout << "  Initial stock required to start recycling loops:";
@@ -495,19 +645,33 @@ void Solver::display_solution()
             int64_t total_factories = 0;
             for (size_t a = 0; a < areas_.size(); ++a)
                 total_factories += SolutionIntegerValue(response_, factories_in_area_[p][a]);
-            std::cout << products_[p].name << ": " << produced << " units ["
-                      << total_factories << " factories]" << std::endl;
+            std::cout << products_[p].name;
+            if (products_[p].rebuilding)
+                std::cout << " [rebuilding delivery]";
+            if (products_[p].recipe_variant > 0)
+                std::cout << " [recipe " << products_[p].recipe_variant + 1 << ']';
+            if (!products_[p].candidate_area.empty())
+                std::cout << " (" << products_[p].candidate_area << ')';
+            std::cout << ": " << produced << " units [" << total_factories << " factories]";
+            const auto gross = SolutionIntegerValue(response_, gross_output_[p]);
+            if (gross > produced)
+                std::cout << ", " << gross - produced << " additional units available in the Depot";
+            std::cout << '\n';
         }
     }
 
-    std::map<std::string, double> crop_demand;
+    std::map<std::string, double> crop_demand, intermediate_demand;
     for (size_t p = 0; p < products_.size(); ++p)
     {
         int64_t copies = 0;
         for (const auto &count : factories_in_area_[p])
             copies += SolutionIntegerValue(response_, count);
+        if (copies == 0)
+            continue;
         for (const auto &[crop, rate] : products_[p].depot_plant_rates)
             crop_demand[crop] += copies * rate;
+        for (const auto &[item, rate] : products_[p].depot_intermediate_rates)
+            intermediate_demand[item] += copies * rate;
     }
     if (!crop_demand.empty())
     {
@@ -519,12 +683,35 @@ void Solver::display_solution()
             for (size_t p = 0; p < products_.size(); ++p)
                 if (products_[p].name == crop)
                 {
+                    int64_t local_loops = 0;
                     for (const auto &count : factories_in_area_[p])
-                        loops += SolutionIntegerValue(response_, count);
-                    output = loops * product_layouts_.at(crop).output_per_minute;
+                        local_loops += SolutionIntegerValue(response_, count);
+                    loops += local_loops;
+                    output += local_loops *
+                              product_layouts_.at(products_[p].layout_key()).output_per_minute;
                 }
             std::cout << crop << ": " << loops << " loops [" << demand << " depot demand / "
                       << output << " capacity]\n";
+        }
+    }
+
+    if (!intermediate_demand.empty())
+    {
+        std::cout << "\n--- Depot Intermediate Supply (units per minute) ---\n";
+        for (const auto &[item, demand] : intermediate_demand)
+        {
+            double supply = 0;
+            for (size_t p = 0; p < products_.size(); ++p)
+            {
+                const auto gross = SolutionIntegerValue(response_, gross_output_[p]);
+                const auto &product = products_[p];
+                if (!product.rebuilding && product.name == item)
+                    supply += gross - SolutionIntegerValue(response_, qty_produced_[p]);
+                if (const auto coproduct = product.coproduct_per_unit.find(item);
+                    coproduct != product.coproduct_per_unit.end())
+                    supply += gross * coproduct->second;
+            }
+            std::cout << item << ": " << supply << " supplied / " << demand << " consumed\n";
         }
     }
 
@@ -552,17 +739,41 @@ void Solver::display_solution()
                 {
                     std::cout << "  - " << products_[p].name << ": " << num_f
                               << " factories" << std::endl;
-                    used_space +=
-                        num_f * (products_[p].factory_width * products_[p].factory_height);
-                    used_depot += num_f * products_[p].factory_depot;
+                    const auto &layout = product_layouts_.at(products_[p].layout_key());
+                    const double footprint = double(layout.bounding_width) * layout.bounding_height;
+                    used_space += num_f * footprint;
+                    used_depot += num_f * layout.depot_length;
                 }
             }
             std::cout << "  Space used: " << used_space << " / "
                       << (areas_[a].pac_width * areas_[a].pac_height) << std::endl;
 
-            std::cout << "  Depot length used: " << used_depot << " / "
-                      << areas_[a].pac_depot_width + areas_[a].pac_depot_height << std::endl;
+            if (areas_[a].depot_bus.empty())
+                std::cout << "  Depot length used: " << used_depot << " / "
+                          << areas_[a].pac_depot_width + areas_[a].pac_depot_height << std::endl;
+            else
+                std::cout << "  Depot Bus frontage used: " << used_depot << " tiles\n";
         }
+    }
+
+    if (std::any_of(areas_.begin(), areas_.end(),
+                    [](const Area &area) { return !area.depot_limits.empty(); }))
+    {
+        std::cout << "\n--- Depot Facility Limits ---\n";
+        for (size_t a = 0; a < areas_.size(); ++a)
+            for (const auto &[facility, limit] : areas_[a].depot_limits)
+            {
+                auto used = areas_[a].installed_facility_count(facility);
+                for (size_t p = 0; p < products_.size(); ++p)
+                {
+                    const auto found = products_[p].factory_facilities.find(facility);
+                    if (found != products_[p].factory_facilities.end())
+                        used += SolutionIntegerValue(response_, factories_in_area_[p][a]) *
+                                static_cast<int64_t>(found->second);
+                }
+                std::cout << "  " << areas_[a].name << " | " << facility << " | "
+                          << used << " / " << limit << '\n';
+            }
     }
 
     std::cout << "\n--- Mineral Consumption (usage / limit) ---" << std::endl;
@@ -573,7 +784,7 @@ void Solver::display_solution()
         {
             if (products_[p].mineral_consumption.count(mineral.name))
                 total_consumed += products_[p].mineral_consumption.at(mineral.name) *
-                                  SolutionIntegerValue(response_, qty_produced_[p]);
+                                  SolutionIntegerValue(response_, gross_output_[p]);
         }
         for (size_t fu = 0; fu < fuels_.size(); ++fu)
         {
@@ -631,13 +842,10 @@ void Solver::display_area_layouts()
         if (W_a <= 0 || H_a <= 0)
             continue;
 
-        struct CellInfo
-        {
-            int bg = -1;
-            int fg = 16;
-            std::string text = " ·";
-        };
-        std::map<std::pair<int, int>, CellInfo> grid;
+        std::map<Cell, CellInfo> grid;
+        std::set<Cell> depot_tiles;
+        for (const auto &piece : areas_[a].depot_bus)
+            stamp_depot_piece(piece, grid, depot_tiles);
         std::map<std::pair<int, int>, int> conveyor_cells;
         std::map<std::pair<int, int>, std::string> conveyor_items;
 
@@ -680,7 +888,7 @@ void Solver::display_area_layouts()
                 int bw = SolutionIntegerValue(response_, slot.bw);
                 int bh = SolutionIntegerValue(response_, slot.bh);
 
-                const auto &layout = product_layouts_.at(products_[p_idx].name);
+                const auto &layout = product_layouts_.at(products_[p_idx].layout_key());
                 int W_0 = layout.bounding_width;
                 int H_0 = layout.bounding_height;
 
@@ -767,7 +975,7 @@ void Solver::display_area_layouts()
             }
         }
 
-        if (active_count == 0)
+        if (active_count == 0 && depot_tiles.empty())
         {
             std::cout << "\n\033[1;36m========================================="
                          "========"
@@ -784,11 +992,12 @@ void Solver::display_area_layouts()
         // Stamp conveyors on grid
         for (const auto &[cell, mask] : conveyor_cells)
         {
-            if (grid.count(cell))
+            const bool over_depot = depot_tiles.count(cell);
+            if (!over_depot && grid.count(cell))
                 continue;
 
             CellInfo ci;
-            ci.bg = -1;
+            ci.bg = over_depot ? grid.at(cell).bg : -1;
 
             std::string item = "";
             auto it_item = conveyor_items.find(cell);
@@ -962,8 +1171,17 @@ void Solver::display_area_layouts()
             for (const auto &entity : layout.entities)
                 facility_types.insert(entity.type);
         for (const auto &type : facility_types)
+        {
+            const auto code = get_facility_code(type, 0);
             std::cout << "  \033[48;5;" << get_facility_color(type) << "m  \033[0m ["
-                      << get_facility_code(type, 0) << "] " << type << '\n';
+                      << (region_.market_region == "domain_2" ? uppercase_facility_code(code) : code)
+                      << "] " << (type == "power_diffuser_2" ? "Xiranite Pylon" : type) << '\n';
+        }
+        for (const auto &piece : areas_[a].depot_bus)
+            print_depot_piece(piece);
+        if (std::any_of(conveyor_cells.begin(), conveyor_cells.end(),
+                        [&](const auto &entry) { return depot_tiles.count(entry.first); }))
+            std::cout << "  Colored routes on the Depot Bus background are overhead pipes.\n";
 
         std::set<std::string> unique_area_items;
         for (const auto &[cell, item] : conveyor_items)

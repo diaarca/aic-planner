@@ -88,6 +88,11 @@ void load_catalog(const std::filesystem::path &path, Dataset &data)
     const auto catalog = read_json_file(path);
     require(catalog.at("schema_version") == 2,
             "Unsupported catalog schema; refresh the game catalog");
+    const auto &items = catalog.at("items");
+    for (const auto &item : items)
+        if (item.at("id") != item.at("name"))
+            data.item_names_by_id.emplace(item.at("id").get<std::string>(),
+                                          item.at("name").get<std::string>());
     const json *market = nullptr;
     if (!region.market_region.empty())
     {
@@ -168,7 +173,7 @@ void load_catalog(const std::filesystem::path &path, Dataset &data)
                 !bindings.at("pipeOutcomeBufferBinding").empty())
                 solid_only = false;
         }
-        if (solid_only)
+        if (solid_only && !facility["recipes"].empty())
             for (const auto *side : {"inputs", "outputs"})
             {
                 auto &ports = facility[side];
@@ -181,22 +186,112 @@ void load_catalog(const std::filesystem::path &path, Dataset &data)
     }
     // Regional supplies may use upstream IDs or their compatibility names.
     for (auto &resource : region.resources)
-        for (const auto &item : catalog.at("items"))
-            if (item.at("id") == resource.name)
+        resource.name = data.item_name(resource.name);
+    std::map<std::string, double> rebuilding_orders;
+    for (const auto &[id, rate] : region.rebuilding_orders)
+    {
+        const auto name = data.item_name(id);
+        require(std::any_of(items.begin(), items.end(),
+                            [&](const auto &item) {
+                                return item.at("name") == name &&
+                                       item.value("transport", "solid") == "solid";
+                            }),
+                "Unknown solid rebuilding order item: " + name);
+        number(rate, name + " rebuilding order rate");
+        require(std::floor(rate) == rate, "Rebuilding order rate must be in whole items/min");
+        require(rebuilding_orders.emplace(name, rate).second, "Duplicate rebuilding order: " + name);
+    }
+    region.rebuilding_orders = std::move(rebuilding_orders);
+    for (const auto &[id, record] : selected)
+    {
+        const auto &properties = record.at("properties");
+        if (data.region.market_region != "domain_2" ||
+            !properties.contains("placeDomainLimitCnt") ||
+            properties.at("placeDomainLimitCnt").empty())
+            continue;
+        const auto &limits = properties.at("placeDomainLimitCnt");
+        region.facility_limits.try_emplace(record.at("name").get<std::string>(),
+                                           limits.front().get<int>());
+    }
+    std::set<std::string> conduit_connections;
+    for (auto &area : data.areas)
+    {
+        for (auto &climate_entry : area.climates)
+        {
+            auto &climate = climate_entry.second;
+            const auto &items = catalog.at("items");
+            const auto item = std::find_if(items.begin(), items.end(),
+                                           [&](const auto &entry) {
+                                               return entry.at("id") == climate.gas ||
+                                                      entry.at("name") == climate.gas;
+                                           });
+            require(item != items.end() && item->value("transport", "solid") == "gas",
+                    "Unknown climate gas " + climate.gas + " in " + area.name);
+            climate.gas = item->at("name");
+        }
+        for (auto &source : area.sources)
+        {
+            const auto &items = catalog.at("items");
+            const auto item = std::find_if(items.begin(), items.end(),
+                                           [&](const auto &entry) {
+                                               return entry.at("id") == source.item ||
+                                                      entry.at("name") == source.item;
+                                           });
+            require(item != items.end(),
+                    "Unknown area source item " + source.item + " in " + area.name);
+            source.item = item->at("name");
+            require(item->value("transport", "solid") != "solid",
+                    "Area source must supply liquid or gas: " + source.item + " in " + area.name);
+            const auto found = selected.find(source.facility);
+            require(found != selected.end(),
+                    "Unknown or disabled area extractor: " + source.facility);
+            const auto &specializations = found->second.at("specializations");
+            const auto raw_id = item->at("id");
+            double maximum = 0;
+            if (specializations.contains("FactoryGasMinerTable"))
             {
-                resource.name = item.at("name").get<std::string>();
-                break;
+                const auto &spec = specializations.at("FactoryGasMinerTable");
+                for (const auto &entry : spec.at("mineable"))
+                    if (entry.at("miningItemId") == raw_id &&
+                        entry.at("consumeItem").at("count") == 0)
+                        maximum = 60000 * entry.at("produceRate").get<double>() /
+                                  spec.at("msPerRound").get<double>();
             }
+            if (specializations.contains("FactoryFluidPumpInTable"))
+            {
+                const auto &spec = specializations.at("FactoryFluidPumpInTable");
+                const auto &media = spec.at("enableLiquidIds");
+                if (std::find(media.begin(), media.end(), raw_id) != media.end())
+                    maximum = 60000 / spec.at("msPerRound").get<double>();
+            }
+            if (source.facility == "udpipe_unloader_1" || source.facility == "udpipe_unloader_2")
+            {
+                unique(conduit_connections, source.conduit_connection,
+                       "conduit_connection in " + area.name);
+                const auto &spec = specializations.at("FactoryUndergroundPipeTable");
+                maximum = std::min(60 * pipe_units_per_second,
+                                   60000 / spec.at("msPerRound").get<double>());
+            }
+            else
+                require(source.conduit_connection.empty(),
+                        "conduit_connection requires a Conduit Outlet in " + area.name);
+            require(maximum > 0 && source.limit <= maximum,
+                    "Invalid extractor or rate for " + source.item + " in " + area.name +
+                        " (maximum " + std::to_string(maximum) + "/min)");
+            source.facility = found->second.at("name");
+        }
+    }
     log(LogLevel::Info, "Loaded catalog ", catalog.at("source").at("version").get<std::string>());
     data.facilities = Facility::from_json(output);
 }
 void validate(Dataset &data)
 {
     number(data.region.base_power, "base_power", true);
-    number(data.region.storage, "storage");
+    const bool wuling = data.region.market_region == "domain_2";
+    number(data.region.storage, "storage", wuling);
     require(std::floor(data.region.base_power) == data.region.base_power,
             "base_power must be integer power units");
-    require(!data.products.empty() && !data.facilities.empty() && !data.areas.empty(),
+    require(!data.products.empty() && !data.facilities.empty() && (wuling || !data.areas.empty()),
             "Empty essential dataset");
     std::set<std::string> resources, facilities, recipes, products, areas, fuels;
     for (const auto &resource : data.region.resources)
@@ -250,13 +345,16 @@ void validate(Dataset &data)
         require(std::abs(product.value * 1000 - std::round(product.value * 1000)) < 1e-6,
                 "Product values support at most three decimal places");
     }
-    for (const auto &area : data.areas)
+    for (auto &area : data.areas)
     {
         unique(areas, area.name, "area");
+        if (wuling)
+            require(area.power_pylon != "power_diffuser_1",
+                    "Use the Xiranite Pylon for Wuling area " + area.name);
         number(area.pac_width, area.name + " width", true);
         number(area.pac_height, area.name + " height", true);
-        require(std::floor(area.pac_width) == area.pac_width &&
-                    std::floor(area.pac_height) == area.pac_height,
+        require(std::floor(area.pac_width) == area.pac_width && area.pac_width <= 1000 &&
+                    std::floor(area.pac_height) == area.pac_height && area.pac_height <= 1000,
                 "Area dimensions must be integer tiles");
         for (const auto &[facility, count] : area.area_facilities)
         {
@@ -265,6 +363,7 @@ void validate(Dataset &data)
             require(count == 0 || facilities.count(facility),
                     "Unknown infrastructure facility: " + facility);
         }
+        validate_area_installations(area, data.facilities);
         std::set<int> sides;
         for (const auto &depot : area.static_depots)
         {
@@ -286,6 +385,9 @@ void validate(Dataset &data)
                     "Multiple depot segments on one edge are unsupported: " + area.name);
         }
     }
+    for (const auto &[facility, limit] : data.region.facility_limits)
+        require(facilities.count(facility) && limit >= 0,
+                "Invalid facility limit in region.json: " + facility);
     for (const auto &fuel : data.fuels)
     {
         unique(fuels, fuel.name, "fuel");
@@ -297,6 +399,12 @@ void validate(Dataset &data)
     }
 }
 } // namespace
+
+std::string Dataset::item_name(const std::string &id_or_name) const
+{
+    const auto found = item_names_by_id.find(id_or_name);
+    return found == item_names_by_id.end() ? id_or_name : found->second;
+}
 
 Dataset Dataset::load(const std::filesystem::path &folder)
 {

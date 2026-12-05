@@ -9,12 +9,15 @@ std::string cli_usage()
 {
     return "Usage: aic_planner [--log-level error|warning|info|debug] [--validate] [--no-layouts] "
            "[--list-products] [--product name] [--blueprints-only] [--solve-seconds seconds] "
+           "[--show-recipe-graph] [--show-production-network] [--show-blueprints] "
            "[--blueprint-algorithm cp-sat|cp-sat-grouped|row-expansion] "
            "[--blueprint-size WIDTHxHEIGHT] [--depot-plants|--embedded-plants] "
+           "[--placement-seconds seconds] "
            "[--compact-seconds seconds] "
            "[--export-enkad directory] [--seed-loop seed] "
            "[--plant-loop plant] [--list-seed-loops] <data_folder>\n"
-           "Blueprint defaults are --blueprint-algorithm row-expansion and --depot-plants.\n";
+           "Valley IV defaults to --blueprint-algorithm row-expansion and --depot-plants.\n"
+           "Wuling defaults to --blueprint-algorithm cp-sat-grouped and --depot-plants.\n";
 }
 
 CliOptions parse_cli(int argc, const char *const argv[])
@@ -54,7 +57,8 @@ CliOptions parse_cli(int argc, const char *const argv[])
         }
         if (argument == "--log-level")
             options.verbosity = parse_log_level(value());
-        else if (argument == "--solve-seconds" || argument == "--compact-seconds")
+        else if (argument == "--solve-seconds" || argument == "--placement-seconds" ||
+                 argument == "--compact-seconds")
         {
             const auto text = value();
             size_t parsed = 0;
@@ -70,8 +74,12 @@ CliOptions parse_cli(int argc, const char *const argv[])
             }
             if (parsed != text.size() || !std::isfinite(seconds) || seconds <= 0)
                 throw std::invalid_argument(error);
-            (argument == "--solve-seconds" ? options.solve_seconds : options.compact_seconds) =
-                seconds;
+            if (argument == "--solve-seconds")
+                options.solve_seconds = seconds;
+            else if (argument == "--placement-seconds")
+                options.placement_seconds = seconds;
+            else
+                options.compact_seconds = seconds;
         }
         else if (argument == "--product")
             set_target(TargetKind::SaleProduct, value());
@@ -121,6 +129,12 @@ CliOptions parse_cli(int argc, const char *const argv[])
             set_command(Command::Validate);
         else if (argument == "--no-layouts")
             options.no_layouts = true;
+        else if (argument == "--show-recipe-graph")
+            options.show_recipe_graph = true;
+        else if (argument == "--show-production-network")
+            options.show_production_network = true;
+        else if (argument == "--show-blueprints")
+            options.show_blueprints = true;
         else if (argument == "--depot-plants" || argument == "--embedded-plants")
         {
             const bool depot = argument == "--depot-plants";
@@ -146,6 +160,10 @@ CliOptions parse_cli(int argc, const char *const argv[])
     if (options.depot_plants.has_value() && options.command != Command::Plan)
         throw std::invalid_argument(
             "--depot-plants and --embedded-plants require blueprint generation");
+    if (options.command != Command::Plan &&
+        (options.show_recipe_graph || options.show_production_network || options.show_blueprints))
+        throw std::invalid_argument(
+            "--show-recipe-graph, --show-production-network and --show-blueprints require planning");
     if (options.target_kind != TargetKind::SaleProduct)
     {
         if (options.command != Command::Plan)

@@ -4,18 +4,19 @@ set(PLANNER_LIB_SOURCES
     blueprint/blueprint_layout.cpp
     blueprint/blueprint_solver.cpp
     blueprint/conveyor_router.cpp
+    blueprint/placement/cp_sat.cpp
+    blueprint/placement/row_expansion.cpp
     blueprint/plant_module.cpp
     blueprint/power_coverage.cpp
-    blueprint/row_expansion.cpp
     data/area.cpp
     data/dataset.cpp
     data/facility.cpp
     data/fuel.cpp
-    data/mineral.cpp
     data/product.cpp
     data/region.cpp
     output/enkad_export.cpp
     output/rendering.cpp
+    production/pipe_distribution.cpp
     production/production_network.cpp
     production/recipe_graph.cpp
     regional/solver.cpp

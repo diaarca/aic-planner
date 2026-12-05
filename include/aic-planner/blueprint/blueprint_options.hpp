@@ -5,6 +5,8 @@
 
 namespace aic
 {
+struct Area;
+
 enum class BlueprintAlgorithm
 {
     CpSatGrouped,
@@ -22,5 +24,8 @@ struct BlueprintOptions
     std::optional<std::pair<int, int>> blueprint_size = std::nullopt;
     BlueprintAlgorithm algorithm = BlueprintAlgorithm::CpSatGrouped;
     bool depot_plants = false;
+    const Area *local_area = nullptr;
+    bool show_recipe_graph = false;
+    bool show_production_network = false;
 };
 } // namespace aic

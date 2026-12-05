@@ -99,7 +99,7 @@ void add_plant_transit_stock(const FactoryNetwork &network, BlueprintLayout &lay
         }
 }
 
-std::map<int, int> add_plant_pylons(FactoryNetwork &network, const RecipeGraph &graph)
+std::map<int, int> add_plant_pylons(FactoryNetwork &network, const Facility *pylon)
 {
     auto &entities = network.entities;
     std::map<int, int> module_pylons;
@@ -126,13 +126,12 @@ std::map<int, int> add_plant_pylons(FactoryNetwork &network, const RecipeGraph &
             check_banks(entities[index]);
             check_banks(entities[entities[index].loop_partner]);
             check_banks(entities[entities[index].loop_harvest]);
-            const auto &pylon = graph.facility("power_diffuser_1");
-            if (pylon.width != 2 || pylon.height != 2)
+            if (!pylon || pylon->width != 2 || pylon->height != 2)
                 throw std::invalid_argument("Plant template requires a 2x2 electric pylon");
             FactoryEntity pole;
             pole.id = entities.size();
-            pole.type = pylon.name;
-            pole.name = pylon.name + "_" + std::to_string(module_pylons.size() + 1);
+            pole.type = pylon->name;
+            pole.name = pylon->name + "_" + std::to_string(module_pylons.size() + 1);
             pole.base_w = 2;
             pole.base_h = 2;
             pole.seed_loop = entities[index].seed_loop;

@@ -28,15 +28,7 @@ The project targets C++17, CMake, and OR-Tools. Use `snake_case` for functions, 
 
 ## Architecture
 
-Sources under `src/` and headers under `include/aic-planner/` follow the same module structure.
-
-- `app/` parses commands, validates option combinations, and runs the selected workflow.
-- `data/` loads and validates offline JSON, including regional catalog selections. The JSON reader includes the source file in its diagnostics.
-- `production/` solves steady-state material balances and sizes seed loops. The production-network builder allocates per-machine flows to distinct ports.
-- `blueprint/` owns layout geometry, facility placement, conveyor routing, fixed plant layouts, pylon coverage, and compaction. The router returns conflicts for placement retries.
-- `regional/` chooses the production mix and packs completed blueprints under resource, power, storage, and area constraints.
-- `output/` prints terminal maps and reports and exports layouts to EnKAD. Reports use the same facility power calculation as the regional solver.
-- `tools/` contains the offline fixture and rendering scripts and the catalog importer. C++ diagnostics use the shared logging header and stderr.
+Sources under `src/` and headers under `include/aic-planner/` are arranged by responsibility. The [model and architecture overview](MODEL.md) maps each stage to its inputs, outputs, and source files. `tools/` contains the catalog importer and fixture extractor. C++ diagnostics use the shared logging header and stderr.
 
 Add behavior-focused regressions for new mechanics. Keep source conversion tests offline with small fixtures; do not make the test suite depend on live provider availability. For geometry, verify bounds, non-overlap, port directions, and conveyor clearance rather than an exact solver-generated arrangement. Fixed templates should match their specified geometry. CLI regressions cover invalid combinations and numeric options.
 

@@ -7,6 +7,7 @@
 #include "aic-planner/data/product.hpp"
 #include "aic-planner/production/recipe_graph.hpp"
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -27,9 +28,11 @@ class BlueprintSolver
 {
   public:
     BlueprintSolver(const std::vector<Facility> &facilities, const std::vector<Mineral> &minerals,
-                    const std::vector<Area> &areas, BlueprintOptions options = {});
+                    const std::vector<Area> &areas, BlueprintOptions options = {},
+                    const BlueprintSolver *share_cache_with = nullptr);
 
-    bool solve(Product &product, BlueprintLayout &layout);
+    bool solve(Product &product, BlueprintLayout &layout, bool reuse_only = false);
+    std::vector<std::pair<Product, BlueprintLayout>> solve_alternatives(const Product &product);
     BlueprintStatus status() const
     {
         return status_;
@@ -46,7 +49,12 @@ class BlueprintSolver
         BlueprintLayout layout;
         std::vector<int> entity_order, stream_order;
     };
-    std::map<std::string, RoutedLayout> routed_layouts_;
+    using LayoutCache = std::map<std::string, std::vector<RoutedLayout>>;
+    std::shared_ptr<LayoutCache> routed_layouts_;
+    std::optional<ProductionPlan> last_plan_;
+
+    bool solve_plan(Product &product, BlueprintLayout &layout, const ProductionPlan &plan,
+                    bool reuse_only = false);
 
     struct PlacementProblem
     {
@@ -55,13 +63,17 @@ class BlueprintSolver
         const std::map<int, int> &module_pylons;
         int grid_w, grid_h;
         bool complex_network, standalone_plant;
+        bool anchored;
     };
     bool generate_layout(const PlacementProblem &problem, const FactoryNetwork &network,
                          BlueprintLayout &layout);
     bool solve_row_expansion(const PlacementProblem &problem, FactoryNetwork network,
                              BlueprintLayout &layout);
-    bool solve_placement(const PlacementProblem &problem, FactoryNetwork network,
-                         const std::map<int, std::vector<int>> &stages, BlueprintLayout &layout);
+    bool solve_cp_sat(const PlacementProblem &problem, const FactoryNetwork &network,
+                      BlueprintLayout &layout);
+    bool solve_cp_sat_placement(const PlacementProblem &problem, FactoryNetwork network,
+                                const std::map<int, std::vector<int>> &stages, BlueprintLayout &layout,
+                                bool feasibility_only = false, bool columns = false);
     static PlacedBlueprintEntity place_entity(const FactoryEntity &entity, int x, int y,
                                                int rotation, int instance_index);
 };

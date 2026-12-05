@@ -6,6 +6,7 @@
 #include <iostream>
 #include <limits>
 #include <numeric>
+#include <set>
 #include <stdexcept>
 
 namespace aic
@@ -71,7 +72,7 @@ void Solver::instantiate_variables()
     std::vector<std::vector<int64_t>> factory_bounds(products_.size());
     for (size_t p = 0; p < products_.size(); ++p)
     {
-        const auto &layout = product_layouts_.at(products_[p].name);
+        const auto &layout = product_layouts_.at(products_[p].layout_key());
         if (layout.bounding_width <= 0 || layout.bounding_height <= 0 || layout.depot_length < 0)
             throw std::invalid_argument("Invalid blueprint bounds for " + products_[p].name);
         int64_t total_factories = 0;
@@ -80,24 +81,28 @@ void Solver::instantiate_variables()
             const int64_t by_area = static_cast<int64_t>(area.pac_width * area.pac_height) /
                                     (layout.bounding_width * layout.bounding_height);
             int64_t capacity = by_area;
-            if (layout.depot_length > 0)
-            {
-                const auto frontage =
-                    static_cast<int64_t>(area.pac_depot_width + area.pac_depot_height);
-                capacity = std::min(capacity, frontage / layout.depot_length);
-            }
+            if (!products_[p].candidate_area.empty() && products_[p].candidate_area != area.name)
+                capacity = 0;
+            else if (!layout.fixed_area.empty())
+                capacity = layout.fixed_area == area.name ? std::min<int64_t>(capacity, 1) : 0;
+            else if (layout.depot_length > 0)
+                capacity = std::min(
+                    capacity, static_cast<int64_t>(area.pac_depot_width + area.pac_depot_height) /
+                                  layout.depot_length);
             factory_bounds[p].push_back(capacity);
             total_factories += capacity;
         }
         int64_t capacity_rate =
             static_cast<int64_t>(std::ceil(total_factories * 60.0 / products_[p].production_time));
         const bool fuel =
+            !products_[p].rebuilding &&
             std::any_of(fuels_.begin(), fuels_.end(),
                         [&](const Fuel &value) { return value.name == products_[p].name; });
         if (products_[p].internal_supply_only)
             capacity_rate = 0;
-        production_bounds.push_back(fuel ? capacity_rate
-                                         : std::min(capacity_rate, max_inventory_rate));
+        production_bounds.push_back(fuel || products_[p].rebuilding
+                                        ? capacity_rate
+                                        : std::min(capacity_rate, max_inventory_rate));
     }
     qty_produced_.clear();
     factories_in_area_.clear();
@@ -116,8 +121,8 @@ void Solver::instantiate_variables()
     {
         int64_t bound = 0;
         for (size_t p = 0; p < products_.size(); ++p)
-            if (products_[p].name == fuel.name)
-                bound =
+            if (!products_[p].rebuilding && products_[p].name == fuel.name)
+                bound +=
                     static_cast<int64_t>(std::ceil(production_bounds[p] * fuel.duration / 60.0));
         num_batteries_active_.push_back(
             cp_model_.NewIntVar(Domain(0, bound)).WithName(fuel.name + "_active"));
@@ -141,6 +146,8 @@ void Solver::instantiate_area_slots()
 
         for (const auto &[name, layout] : product_layouts_)
         {
+            if (!layout.fixed_area.empty())
+                continue;
             int area = layout.bounding_width * layout.bounding_height;
             if (layout.depot_length > 0)
             {
@@ -181,6 +188,9 @@ void Solver::instantiate_area_slots()
             {
                 K = 0;
             }
+            for (const auto &[name, layout] : product_layouts_)
+                if (layout.fixed_area == areas_[a].name)
+                    ++K;
 
             for (int k = 0; k < K; ++k)
             {
@@ -217,6 +227,28 @@ void Solver::declare_constraints()
 
 void Solver::declare_production_constraints()
 {
+    const auto area_usage = [&](const std::string &facility, size_t a)
+    {
+        LinearExpr usage(areas_[a].installed_facility_count(facility));
+        for (size_t p = 0; p < products_.size(); ++p)
+        {
+            const auto found = products_[p].factory_facilities.find(facility);
+            if (found != products_[p].factory_facilities.end())
+                usage += LinearExpr::Term(factories_in_area_[p][a],
+                                          static_cast<int64_t>(found->second));
+        }
+        return usage;
+    };
+    for (const auto &[facility, limit] : region_.facility_limits)
+    {
+        LinearExpr usage;
+        for (size_t a = 0; a < areas_.size(); ++a)
+            usage += area_usage(facility, a);
+        cp_model_.AddLessOrEqual(usage, limit);
+    }
+    for (size_t a = 0; a < areas_.size(); ++a)
+        for (const auto &[facility, limit] : areas_[a].depot_limits)
+            cp_model_.AddLessOrEqual(area_usage(facility, a), limit);
     // Build the fuel map for easier lookup
     std::map<std::string, size_t> fuel_map;
     for (size_t fu = 0; fu < fuels_.size(); ++fu)
@@ -224,11 +256,44 @@ void Solver::declare_production_constraints()
         fuel_map[fuels_[fu].name] = fu;
     }
 
-    // Map of product name to product index
-    std::map<std::string, size_t> product_map;
+    std::map<std::string, LinearExpr> production_by_item;
+    std::map<std::string, LinearExpr> rebuilding_by_item;
+    std::map<std::string, double> unit_value;
     for (size_t p = 0; p < products_.size(); ++p)
     {
-        product_map[products_[p].name] = p;
+        const auto &product = products_[p];
+        if (product.rebuilding)
+            rebuilding_by_item[product.name] += qty_produced_[p];
+        else
+        {
+            production_by_item[product.name] += qty_produced_[p];
+            unit_value[product.name] = product.value;
+        }
+    }
+    for (const auto &[item, rate] : region_.rebuilding_orders)
+        cp_model_.AddEquality(rebuilding_by_item[item], static_cast<int64_t>(rate));
+
+    constexpr int64_t rate_scale = 1'000'000;
+    std::map<std::string, LinearExpr> depot_demand, depot_output;
+    for (size_t p = 0; p < products_.size(); ++p)
+        for (const auto &[item, rate] : products_[p].depot_intermediate_rates)
+            depot_demand[item] += LinearExpr::Sum(factories_in_area_[p]) *
+                                  static_cast<int64_t>(std::ceil(rate * rate_scale - 1e-7));
+
+    gross_output_.assign(qty_produced_.begin(), qty_produced_.end());
+    for (size_t p = 0; p < products_.size(); ++p)
+    {
+        const auto &product = products_[p];
+        if (product.rebuilding || !depot_demand.count(product.name))
+            continue;
+        const double output_rate = product_layouts_.at(product.layout_key()).output_per_minute;
+        const int64_t capacity = std::llround(output_rate);
+        if (capacity <= 0 || std::abs(output_rate - capacity) > 1e-8)
+            throw std::invalid_argument("Depot intermediate needs a whole-unit output rate: " +
+                                        product.name);
+        gross_output_[p] = LinearExpr::Sum(factories_in_area_[p]) * capacity;
+        cp_model_.AddLessOrEqual(qty_produced_[p], gross_output_[p]);
+        depot_output[product.name] += gross_output_[p];
     }
 
     // Objective: Maximize total net value (sold products)
@@ -245,16 +310,15 @@ void Solver::declare_production_constraints()
     for (size_t fu = 0; fu < fuels_.size(); ++fu)
     {
         const std::string &fuel_name = fuels_[fu].name;
-        if (product_map.count(fuel_name))
+        if (production_by_item.count(fuel_name))
         {
-            size_t p = product_map.at(fuel_name);
             int64_t d_fu = static_cast<int64_t>(fuels_[fu].duration);
             int64_t cost_coeff_fu = static_cast<int64_t>(
-                std::llround((obj_scale_factor_ * 60 / d_fu) * products_[p].value));
+                std::llround((obj_scale_factor_ * 60 / d_fu) * unit_value.at(fuel_name)));
             objective += LinearExpr::Term(num_batteries_active_[fu], -cost_coeff_fu);
 
             LinearExpr c_fuel_bal;
-            c_fuel_bal += LinearExpr::Term(qty_produced_[p], d_fu);
+            c_fuel_bal += production_by_item.at(fuel_name) * d_fu;
             c_fuel_bal += LinearExpr::Term(num_batteries_active_[fu], -60);
             cp_model_.AddGreaterOrEqual(c_fuel_bal, 0);
         }
@@ -267,15 +331,15 @@ void Solver::declare_production_constraints()
     cp_model_.Maximize(objective);
 
     // Storage Capacity Constraint
-    for (size_t p = 0; p < products_.size(); ++p)
+    for (const auto &[item, produced] : production_by_item)
     {
-        if (fuel_map.count(products_[p].name))
+        if (fuel_map.count(item))
         {
-            size_t fu = fuel_map.at(products_[p].name);
+            size_t fu = fuel_map.at(item);
             int64_t d_fu = static_cast<int64_t>(fuels_[fu].duration);
 
             LinearExpr c_storage_capa;
-            c_storage_capa += LinearExpr::Term(qty_produced_[p], d_fu);
+            c_storage_capa += produced * d_fu;
             c_storage_capa += LinearExpr::Term(num_batteries_active_[fu], -60);
             int64_t max_storage =
                 static_cast<int64_t>((region_.storage / (inventory_horizon_hours * 60.0)) * d_fu);
@@ -285,8 +349,39 @@ void Solver::declare_production_constraints()
         {
             int64_t max_storage =
                 static_cast<int64_t>(region_.storage / (inventory_horizon_hours * 60.0));
-            cp_model_.AddLessOrEqual(qty_produced_[p], max_storage);
+            cp_model_.AddLessOrEqual(produced, max_storage);
         }
+    }
+
+    std::map<std::string, LinearExpr> coproducts;
+    for (size_t p = 0; p < products_.size(); ++p)
+        for (const auto &[item, rate] : products_[p].coproduct_per_unit)
+            coproducts[item] += gross_output_[p] *
+                                static_cast<int64_t>(std::ceil(rate * rate_scale - 1e-7));
+    for (const auto &[item, demand] : depot_demand)
+    {
+        const auto remaining = depot_output[item] * rate_scale + coproducts[item] - demand;
+        cp_model_.AddGreaterOrEqual(remaining, production_by_item[item] * rate_scale);
+        const auto storage_rate = static_cast<int64_t>(
+            region_.storage / (inventory_horizon_hours * 60.0) * rate_scale);
+        cp_model_.AddLessOrEqual(remaining, storage_rate);
+    }
+    for (auto &[item, stored] : coproducts)
+    {
+        if (depot_demand.count(item))
+            continue;
+        if (const auto produced = production_by_item.find(item); produced != production_by_item.end())
+            stored += produced->second * rate_scale;
+        int64_t divisor = 1;
+        if (const auto fuel = fuel_map.find(item); fuel != fuel_map.end())
+        {
+            divisor = static_cast<int64_t>(fuels_[fuel->second].duration);
+            stored = stored * divisor - LinearExpr::Term(num_batteries_active_[fuel->second],
+                                                         60 * rate_scale);
+        }
+        const auto capacity = static_cast<int64_t>(
+            region_.storage / (inventory_horizon_hours * 60.0) * rate_scale * divisor);
+        cp_model_.AddLessOrEqual(stored, capacity);
     }
 
     // Mineral limits
@@ -301,17 +396,16 @@ void Solver::declare_production_constraints()
         {
             if (products_[p].mineral_consumption.count(mineral_name))
             {
-                c_mineral += LinearExpr::Term(
-                    qty_produced_[p],
-                    static_cast<int64_t>(std::ceil(
-                        products_[p].mineral_consumption.at(mineral_name) * 1000000 - 1e-7)));
+                c_mineral += gross_output_[p] *
+                             static_cast<int64_t>(std::ceil(
+                                 products_[p].mineral_consumption.at(mineral_name) * rate_scale -
+                                 1e-7));
             }
         }
         cp_model_.AddLessOrEqual(c_mineral, mineral_limit);
     }
 
     // Reserve enough plant output to run every installed consumer at its blueprint rate.
-    constexpr int64_t rate_scale = 1'000'000;
     std::map<std::string, LinearExpr> crop_demand;
     for (size_t p = 0; p < products_.size(); ++p)
         for (const auto &[crop, rate] : products_[p].depot_plant_rates)
@@ -327,7 +421,7 @@ void Solver::declare_production_constraints()
             std::ceil(products_[p].production_time * rate_scale - 1e-7));
         const auto spare_capacity = factory_capacity * LinearExpr::Sum(factories_in_area_[p]) -
                                     LinearExpr::Term(qty_produced_[p], production_time);
-        if (crop_demand.count(products_[p].name))
+        if (crop_demand.count(products_[p].name) || depot_demand.count(products_[p].name))
             cp_model_.AddGreaterOrEqual(spare_capacity, 0);
         else
             cp_model_.AddLinearConstraint(spare_capacity, Domain(0, factory_capacity - 1));
@@ -335,21 +429,22 @@ void Solver::declare_production_constraints()
 
     for (const auto &[crop, demand] : crop_demand)
     {
-        const auto supplier = product_map.find(crop);
-        if (supplier == product_map.end())
+        LinearExpr surplus = -demand;
+        int64_t max_capacity = 0;
+        for (size_t p = 0; p < products_.size(); ++p)
         {
-            cp_model_.AddEquality(demand, 0);
-            continue;
+            const auto &supplier = products_[p];
+            if (supplier.rebuilding || supplier.name != crop)
+                continue;
+            const auto capacity = static_cast<int64_t>(std::floor(
+                product_layouts_.at(supplier.layout_key()).output_per_minute * rate_scale + 1e-7));
+            if (capacity <= 0)
+                throw std::invalid_argument("Invalid depot plant output rate for " + crop);
+            max_capacity = std::max(max_capacity, capacity);
+            surplus += LinearExpr::Sum(factories_in_area_[p]) * capacity -
+                       LinearExpr::Term(qty_produced_[p], rate_scale);
         }
-        const size_t p = supplier->second;
-        const auto capacity = static_cast<int64_t>(std::floor(
-            product_layouts_.at(crop).output_per_minute * rate_scale + 1e-7));
-        if (capacity <= 0)
-            throw std::invalid_argument("Invalid depot plant output rate for " + crop);
-        auto surplus = LinearExpr::Term(qty_produced_[p], -rate_scale) - demand;
-        for (const auto &copies : factories_in_area_[p])
-            surplus += LinearExpr::Term(copies, capacity);
-        cp_model_.AddLinearConstraint(surplus, Domain(0, capacity - 1));
+        cp_model_.AddLinearConstraint(surplus, Domain(0, std::max<int64_t>(0, max_capacity - 1)));
     }
 }
 
@@ -365,6 +460,59 @@ void Solver::declare_area_constraints()
         }
         int W_a = areas_[a].pac_width;
         int H_a = areas_[a].pac_height;
+        const auto eligible = [&](const Product &product)
+        {
+            const auto &layout = product_layouts_.at(product.layout_key());
+            return (product.candidate_area.empty() || product.candidate_area == areas_[a].name) &&
+                   (layout.fixed_area.empty() || layout.fixed_area == areas_[a].name);
+        };
+        const bool only_anchored =
+            std::none_of(products_.begin(), products_.end(),
+                         [&](const Product &product) {
+                             return eligible(product) &&
+                                    product_layouts_.at(product.layout_key()).fixed_area.empty();
+                         });
+        const auto &bus = areas_[a].depot_bus;
+        std::optional<NoOverlap2DConstraint> movable_bus_clearance;
+        if (!only_anchored && !bus.empty())
+        {
+            movable_bus_clearance = cp_model_.AddNoOverlap2D();
+            for (const auto &piece : bus)
+                movable_bus_clearance->AddRectangle(
+                    cp_model_.NewFixedSizeIntervalVar(LinearExpr(piece.x), piece.width),
+                    cp_model_.NewFixedSizeIntervalVar(LinearExpr(piece.y), piece.height));
+        }
+        for (size_t p = 0; p < products_.size(); ++p)
+        {
+            const auto &product = products_[p];
+            const auto &layout = product_layouts_.at(product.layout_key());
+            if (eligible(product) && !layout.fixed_area.empty() &&
+                layout.overlaps_depot_bus(bus, layout.area_origin))
+                cp_model_.AddEquality(factories_in_area_[p][a], 0);
+        }
+        const auto interferes = [](const BlueprintLayout &a, const BlueprintLayout &b)
+        {
+            for (const auto &target : a.needed_climates)
+                for (const auto &zone : b.emitted_climates)
+                    if (target.environment != zone.environment && target.x < zone.x + zone.width &&
+                        zone.x < target.x + target.width && target.y < zone.y + zone.height &&
+                        zone.y < target.y + target.height)
+                        return true;
+            return false;
+        };
+        for (size_t p = 0; p < products_.size(); ++p)
+            if (eligible(products_[p]))
+            {
+                const auto &left = product_layouts_.at(products_[p].layout_key());
+                for (size_t q = p + 1; q < products_.size(); ++q)
+                    if (eligible(products_[q]))
+                    {
+                        const auto &right = product_layouts_.at(products_[q].layout_key());
+                        if (interferes(left, right) || interferes(right, left))
+                            cp_model_.AddLessOrEqual(
+                                factories_in_area_[p][a] + factories_in_area_[q][a], 1);
+                    }
+            }
 
         bool has_top_depot = false;
         int top_x1 = 0, top_x2 = W_a - 1;
@@ -414,9 +562,10 @@ void Solver::declare_area_constraints()
         LinearExpr used_area;
         for (size_t p = 0; p < products_.size(); ++p)
         {
-            const auto &layout = product_layouts_.at(products_[p].name);
-            used_area += LinearExpr::Term(factories_in_area_[p][a],
-                                          layout.bounding_width * layout.bounding_height);
+            const auto &layout = product_layouts_.at(products_[p].layout_key());
+            if (layout.fixed_area.empty())
+                used_area += LinearExpr::Term(factories_in_area_[p][a],
+                                              layout.bounding_width * layout.bounding_height);
         }
         cp_model_.AddLessOrEqual(used_area, W_a * H_a);
 
@@ -465,11 +614,27 @@ void Solver::declare_area_constraints()
             LinearExpr bw_expr;
             LinearExpr bh_expr;
             LinearExpr attached;
+            LinearExpr movable;
             for (size_t p = 0; p < products_.size(); ++p)
             {
-                const auto &layout = product_layouts_.at(products_[p].name);
-                if (layout.depot_length > 0)
+                const auto &product = products_[p];
+                const auto &layout = product_layouts_.at(product.layout_key());
+                const bool requires_static_depot =
+                    layout.fixed_area.empty() && layout.depot_length > 0;
+                if (requires_static_depot)
                     attached += slot.is_prod[p];
+                if (!eligible(product))
+                    cp_model_.AddEquality(slot.is_prod[p], 0);
+                if (movable_bus_clearance && layout.fixed_area.empty())
+                    movable += slot.is_prod[p];
+                if (!layout.fixed_area.empty())
+                {
+                    cp_model_.AddEquality(slot.bx, layout.area_origin.first)
+                        .OnlyEnforceIf(slot.is_prod[p]);
+                    cp_model_.AddEquality(slot.by, layout.area_origin.second)
+                        .OnlyEnforceIf(slot.is_prod[p]);
+                    cp_model_.AddEquality(slot.is_rot[0], 1).OnlyEnforceIf(slot.is_prod[p]);
+                }
                 int bw0 = layout.bounding_width;
                 int bh0 = layout.bounding_height;
 
@@ -477,7 +642,7 @@ void Solver::declare_area_constraints()
                 {
                     int cur_w = (r == 0 || r == 180) ? bw0 : bh0;
                     int cur_h = (r == 0 || r == 180) ? bh0 : bw0;
-                    const bool fits_depot = layout.depot_length > 0 ? bw0 <= depot_capacity.at(r)
+                    const bool fits_depot = requires_static_depot ? bw0 <= depot_capacity.at(r)
                                                                   : r < 180;
                     if (!fits_depot || cur_w > W_a || cur_h > H_a)
                     {
@@ -492,7 +657,7 @@ void Solver::declare_area_constraints()
 
                     bw_expr += LinearExpr::Term(is_pr, cur_w);
                     bh_expr += LinearExpr::Term(is_pr, cur_h);
-                    if (layout.depot_length > 0)
+                    if (requires_static_depot)
                         depot_usage[r] += LinearExpr::Term(is_pr, bw0);
                 }
             }
@@ -556,6 +721,14 @@ void Solver::declare_area_constraints()
             IntervalVar iy = cp_model_.NewOptionalIntervalVar(slot.by, slot.bh, end_y, slot.active);
             x_intervals.push_back(ix);
             y_intervals.push_back(iy);
+            if (movable_bus_clearance)
+            {
+                const auto present = cp_model_.NewBoolVar();
+                cp_model_.AddEquality(present, movable);
+                movable_bus_clearance->AddRectangle(
+                    cp_model_.NewOptionalIntervalVar(slot.bx, slot.bw, end_x, present),
+                    cp_model_.NewOptionalIntervalVar(slot.by, slot.bh, end_y, present));
+            }
 
             if (k + 1 < area_slots_[a].size())
             {
@@ -565,10 +738,35 @@ void Solver::declare_area_constraints()
 
         for (const auto &[rotation, usage] : depot_usage)
             cp_model_.AddLessOrEqual(usage, depot_capacity.at(rotation));
-        NoOverlap2DConstraint no_overlap = cp_model_.AddNoOverlap2D();
-        for (size_t i = 0; i < x_intervals.size(); ++i)
+        if (only_anchored)
         {
-            no_overlap.AddRectangle(x_intervals[i], y_intervals[i]);
+            std::map<std::pair<int, int>, std::vector<IntVar>> tile_users;
+            for (size_t p = 0; p < products_.size(); ++p)
+            {
+                const auto &product = products_[p];
+                if (!eligible(product))
+                    continue;
+                const auto &layout = product_layouts_.at(product.layout_key());
+                std::set<std::pair<int, int>> occupied;
+                for (const auto &entity : layout.entities)
+                    for (int x = entity.x; x < entity.x + entity.width; ++x)
+                        for (int y = entity.y; y < entity.y + entity.height; ++y)
+                            occupied.emplace(x, y);
+                for (const auto &[tile, directions] : layout.conveyor_cells)
+                    occupied.insert(tile);
+                for (const auto &[x, y] : occupied)
+                    tile_users[{x + layout.area_origin.first, y + layout.area_origin.second}]
+                        .push_back(factories_in_area_[p][a]);
+            }
+            for (const auto &[tile, users] : tile_users)
+                if (users.size() > 1)
+                    cp_model_.AddLessOrEqual(LinearExpr::Sum(users), 1);
+        }
+        else
+        {
+            NoOverlap2DConstraint no_overlap = cp_model_.AddNoOverlap2D();
+            for (size_t i = 0; i < x_intervals.size(); ++i)
+                no_overlap.AddRectangle(x_intervals[i], y_intervals[i]);
         }
 
         for (size_t p = 0; p < products_.size(); ++p)
@@ -589,12 +787,33 @@ void Solver::declare_power_constraints()
     for (const auto &area : areas_)
         static_demand +=
             static_cast<int64_t>(facility_power_consumption(area.area_facilities, facility_power_));
+    const int64_t max_power_allowed = static_cast<int64_t>(region_.base_power) - static_demand;
+    const bool has_fuel_blueprint =
+        std::any_of(products_.begin(), products_.end(), [&](const Product &product)
+                    {
+                        return !product.rebuilding &&
+                               std::any_of(fuels_.begin(), fuels_.end(), [&](const Fuel &fuel)
+                                           { return fuel.name == product.name && fuel.power > 0; });
+                    });
+    bool reported_power_limit = false;
 
     LinearExpr c_power_cons;
     for (size_t p = 0; p < products_.size(); ++p)
     {
         const auto factory_power = static_cast<int64_t>(
             facility_power_consumption(products_[p].factory_facilities, facility_power_));
+        if (!has_fuel_blueprint && factory_power > max_power_allowed)
+        {
+            if (!reported_power_limit)
+            {
+                log(LogLevel::Info, "No fuel blueprint is available. Fixed infrastructure uses ",
+                    static_demand, " W of ", region_.base_power, " W, leaving ",
+                    max_power_allowed, " W for factories");
+                reported_power_limit = true;
+            }
+            log(LogLevel::Info, products_[p].layout_key(), " needs ", factory_power,
+                " W per factory and exceeds available base power");
+        }
         if (factory_power > 0)
         {
             for (size_t a = 0; a < areas_.size(); ++a)
@@ -607,7 +826,6 @@ void Solver::declare_power_constraints()
             LinearExpr::Term(num_batteries_active_[fu], -static_cast<int64_t>(fuels_[fu].power));
     }
 
-    int64_t max_power_allowed = static_cast<int64_t>(region_.base_power) - static_demand;
     cp_model_.AddLessOrEqual(c_power_cons, max_power_allowed);
 }
 

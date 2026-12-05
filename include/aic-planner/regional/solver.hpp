@@ -59,6 +59,7 @@ class Solver
     operations_research::sat::CpModelBuilder cp_model_;
     operations_research::sat::CpSolverResponse response_;
     std::vector<operations_research::sat::IntVar> qty_produced_;
+    std::vector<operations_research::sat::LinearExpr> gross_output_;
     std::vector<std::vector<operations_research::sat::IntVar>> factories_in_area_;
     std::vector<operations_research::sat::IntVar> num_batteries_active_;
     int64_t obj_scale_factor_;

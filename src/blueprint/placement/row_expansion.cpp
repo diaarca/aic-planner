@@ -1,7 +1,8 @@
-#include "aic-planner/blueprint/blueprint_compactor.hpp"
 #include "aic-planner/blueprint/blueprint_solver.hpp"
+#include "aic-planner/blueprint/blueprint_compactor.hpp"
 #include "aic-planner/blueprint/plant_module.hpp"
 #include "aic-planner/blueprint/power_coverage.hpp"
+#include "aic-planner/blueprint/conveyor_router.hpp"
 #include "aic-planner/logging.hpp"
 #include <algorithm>
 #include <array>
