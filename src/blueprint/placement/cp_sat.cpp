@@ -198,14 +198,21 @@ bool BlueprintSolver::solve_cp_sat_placement(
     const int loader_count = std::count_if(entities.begin(), entities.end(),
                                           [&](const auto &entity) { return is_loader(entity.id); });
     const int loader_width = loader_count ? graph_.facility("loader_1").width : 0;
-    auto obstacles = plan.area ? plan.area->depot_bus : std::vector<DepotBusPiece>{};
-    if (plan.area && plan.area->rebuilding_port && !network.delivery)
-        obstacles.push_back(*plan.area->rebuilding_port);
-    std::set<std::pair<int, int>> fixed_tiles;
-    for (const auto &piece : obstacles)
+    const auto *rebuilding_obstacle = plan.area && plan.area->rebuilding_port && !network.delivery
+                                         ? &*plan.area->rebuilding_port
+                                         : nullptr;
+    std::vector<std::pair<int, int>> rebuilding_tiles, depot_tiles;
+    const auto append_tiles = [](const DepotBusPiece &piece, auto &tiles)
+    {
         for (int x = piece.x; x < piece.x + piece.width; ++x)
             for (int y = piece.y; y < piece.y + piece.height; ++y)
-                fixed_tiles.emplace(x, y);
+                tiles.emplace_back(x, y);
+    };
+    if (rebuilding_obstacle)
+        append_tiles(*rebuilding_obstacle, rebuilding_tiles);
+    if (local_bus)
+        for (const auto &piece : plan.area->depot_bus)
+            append_tiles(piece, depot_tiles);
     const auto attachment_points = local_bus ? depot_attachments(*plan.area, unloader_width)
                                              : std::vector<std::tuple<int, int, int>>{};
     const auto loader_points = loader_count
@@ -423,9 +430,23 @@ bool BlueprintSolver::solve_cp_sat_placement(
             model.AddEquality(posY[entity.id], posY[entity.projection_target] + projector->dy);
         }
     }
-    for (const auto &piece : obstacles)
-        no_overlap.AddRectangle(model.NewFixedSizeIntervalVar(LinearExpr(piece.x), piece.width),
-                                model.NewFixedSizeIntervalVar(LinearExpr(piece.y), piece.height));
+    if (rebuilding_obstacle)
+        no_overlap.AddRectangle(
+            model.NewFixedSizeIntervalVar(LinearExpr(rebuilding_obstacle->x),
+                                         rebuilding_obstacle->width),
+            model.NewFixedSizeIntervalVar(LinearExpr(rebuilding_obstacle->y),
+                                         rebuilding_obstacle->height));
+    std::optional<NoOverlap2DConstraint> ground_occupancy;
+    if (local_bus)
+    {
+        ground_occupancy = model.AddNoOverlap2D();
+        for (int i = 0; i < N; ++i)
+            ground_occupancy->AddRectangle(intX[i], intY[i]);
+        for (const auto &piece : plan.area->depot_bus)
+            ground_occupancy->AddRectangle(
+                model.NewFixedSizeIntervalVar(LinearExpr(piece.x), piece.width),
+                model.NewFixedSizeIntervalVar(LinearExpr(piece.y), piece.height));
+    }
 
     if (complex_network && !staged && !problem.anchored)
         for (int i = 0; i < N; ++i)
@@ -859,12 +880,16 @@ bool BlueprintSolver::solve_cp_sat_placement(
                 model.AddBoolAnd({separate, source_access}).OnlyEnforceIf(destination_access);
                 model.AddBoolOr({separate.Not(), adjacent, destination_access});
             }
-            no_overlap.AddRectangle(
-                model.NewOptionalFixedSizeIntervalVar(src_pa->ax, 1, source_access),
-                model.NewOptionalFixedSizeIntervalVar(src_pa->ay, 1, source_access));
-            no_overlap.AddRectangle(
-                model.NewOptionalFixedSizeIntervalVar(dst_pa->ax, 1, destination_access),
-                model.NewOptionalFixedSizeIntervalVar(dst_pa->ay, 1, destination_access));
+            const auto add_access = [&](const PortAccessVar &port, BoolVar present)
+            {
+                const auto x = model.NewOptionalFixedSizeIntervalVar(port.ax, 1, present);
+                const auto y = model.NewOptionalFixedSizeIntervalVar(port.ay, 1, present);
+                no_overlap.AddRectangle(x, y);
+                if (ground_occupancy && s.phase == MaterialPhase::Solid)
+                    ground_occupancy->AddRectangle(x, y);
+            };
+            add_access(*src_pa, source_access);
+            add_access(*dst_pa, destination_access);
         }
     }
 
@@ -1194,7 +1219,9 @@ bool BlueprintSolver::solve_cp_sat_placement(
         }
 
         fix_plant_paths(network, layout, standalone_plant);
-        layout.blocked_tiles.assign(fixed_tiles.begin(), fixed_tiles.end());
+        layout.blocked_tiles = rebuilding_tiles;
+        if (local_bus)
+            layout.depot_bus = plan.area->depot_bus;
         auto candidate_streams = streams;
         const bool mixed_crossings = plan.area && plan.area->allow_pipe_over_belt;
         auto routing = route_conveyors(layout, candidate_streams, grid_w, grid_h, deadline,
@@ -1222,7 +1249,8 @@ bool BlueprintSolver::solve_cp_sat_placement(
             for (const auto &[x, y] : reserved_approaches)
                 reserved_cells.emplace_back(SolutionIntegerValue(response, x),
                                             SolutionIntegerValue(response, y));
-            reserved_cells.insert(reserved_cells.end(), fixed_tiles.begin(), fixed_tiles.end());
+            reserved_cells.insert(reserved_cells.end(), rebuilding_tiles.begin(), rebuilding_tiles.end());
+            reserved_cells.insert(reserved_cells.end(), depot_tiles.begin(), depot_tiles.end());
             if (electric_pylon_)
                 complete = place_electric_pylons(layout, network, *electric_pylon_, grid_w, grid_h,
                                                  reserved_cells, deadline);

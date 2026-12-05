@@ -120,6 +120,11 @@ RoutingResult route_conveyors(BlueprintLayout &layout, std::vector<StreamLink> &
             }
         }
     }
+    std::set<std::pair<int, int>> depot_cells;
+    for (const auto &piece : layout.depot_bus)
+        for (int dy = 0; dy < piece.height; ++dy)
+            for (int dx = 0; dx < piece.width; ++dx)
+                depot_cells.emplace(piece.x + dx, piece.y + dy);
 
     auto get_dir_mask = [](int dx, int dy) -> int
     {
@@ -349,7 +354,8 @@ RoutingResult route_conveyors(BlueprintLayout &layout, std::vector<StreamLink> &
         const auto found = reserved_paths.find({x, y});
         const auto &endpoints = stream_endpoints[stream];
         const std::pair<int, int> cell{x, y};
-        return facility_cells.count({x, y}) ||
+        return facility_cells.count(cell) ||
+               (streams[stream].phase == MaterialPhase::Solid && depot_cells.count(cell)) ||
                (found != reserved_paths.end() && found->second != stream) ||
                ((!allow_overpasses || (allow_pipe_over_belt && !elevated)) &&
                 cell != endpoints.start_pt && cell != endpoints.target_pt &&

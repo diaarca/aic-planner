@@ -231,6 +231,46 @@ static std::string facility_label_cell(const std::string &code, int width, int c
     return text;
 }
 
+namespace
+{
+using Cell = std::pair<int, int>;
+
+struct CellInfo
+{
+    int bg = -1;
+    int fg = 16;
+    std::string text = " ·";
+};
+
+const char *depot_code(const DepotBusPiece &piece)
+{
+    return piece.facility == "log_hongs_bus_source" ? "DP" : "DB";
+}
+
+void stamp_depot_piece(const DepotBusPiece &piece, std::map<Cell, CellInfo> &grid,
+                       std::set<Cell> &depot_tiles)
+{
+    for (int dy = 0; dy < piece.height; ++dy)
+        for (int dx = 0; dx < piece.width; ++dx)
+        {
+            const auto cell = std::make_pair(piece.x + dx, piece.y + dy);
+            depot_tiles.insert(cell);
+            grid[cell] = {220, 16, dy == piece.height / 2
+                                       ? facility_label_cell(depot_code(piece), piece.width, dx)
+                                       : "  "};
+        }
+}
+
+void print_depot_piece(const DepotBusPiece &piece)
+{
+    std::cout << "  [" << depot_code(piece) << "] "
+              << (piece.facility == "log_hongs_bus_source" ? "Depot Bus Port" : "Depot Bus Section")
+              << " | Size: " << piece.width << 'x' << piece.height
+              << " | Rot: " << piece.rotation << "°"
+              << " | Pos: (" << piece.x << ',' << piece.y << ") | Shared area facility\n";
+}
+} // namespace
+
 void BlueprintLayout::print() const
 {
     if (entities.empty())
@@ -251,6 +291,18 @@ void BlueprintLayout::print() const
         max_x = std::max(max_x, cell.first);
         min_y = std::min(min_y, cell.second);
         max_y = std::max(max_y, cell.second);
+    }
+    std::vector<const DepotBusPiece *> visible_depot_bus;
+    for (const auto &piece : depot_bus)
+        if (piece.x <= max_x + 1 && piece.x + piece.width >= min_x &&
+            piece.y <= max_y + 1 && piece.y + piece.height >= min_y)
+            visible_depot_bus.push_back(&piece);
+    for (const auto *piece : visible_depot_bus)
+    {
+        min_x = std::min(min_x, piece->x);
+        max_x = std::max(max_x, piece->x + piece->width - 1);
+        min_y = std::min(min_y, piece->y);
+        max_y = std::max(max_y, piece->y + piece->height - 1);
     }
 
     std::cout << "\n\033[1;36m================================================="
@@ -276,13 +328,10 @@ void BlueprintLayout::print() const
     if (!pipe_belt_crossings.empty())
         std::cout << "  Elevated pipe/belt crossings: " << pipe_belt_crossings.size() << "\n";
 
-    struct CellInfo
-    {
-        int bg = -1;
-        int fg = 16;
-        std::string text = " ·";
-    };
-    std::map<std::pair<int, int>, CellInfo> grid;
+    std::map<Cell, CellInfo> grid;
+    std::set<Cell> depot_tiles;
+    for (const auto *piece : visible_depot_bus)
+        stamp_depot_piece(*piece, grid, depot_tiles);
 
     for (const auto &e : entities)
     {
@@ -360,16 +409,17 @@ void BlueprintLayout::print() const
         }
     }
 
-    // Place conveyors on empty cells
+    // Keep the Depot Bus background visible below pipes.
     for (const auto &[cell, mask] : conveyor_cells)
     {
         int cx = cell.first;
         int cy = cell.second;
-        if (grid.count({cx, cy}))
+        const bool over_depot = depot_tiles.count(cell);
+        if (!over_depot && grid.count(cell))
             continue; // Entity footprint takes precedence
 
         CellInfo ci;
-        ci.bg = -1;
+        ci.bg = over_depot ? grid.at(cell).bg : -1;
 
         std::string item = "";
         auto it_item = conveyor_items.find(cell);
@@ -428,7 +478,7 @@ void BlueprintLayout::print() const
     bool has_depot_at_top = false;
     for (const auto &e : entities)
     {
-        if (e.is_unloader && e.y + e.height - 1 == max_y)
+        if (fixed_area.empty() && e.is_unloader && e.y + e.height - 1 == max_y)
             has_depot_at_top = true;
     }
     if (has_depot_at_top)
@@ -440,13 +490,15 @@ void BlueprintLayout::print() const
     }
 
     // X-axis header
-    if (max_x >= 10)
+    if (min_x < 0 || max_x >= 10)
     {
         std::cout << "        ";
         for (int x = min_x; x <= max_x; ++x)
         {
             int t = x / 10;
-            if (t > 0)
+            if (x < 0)
+                std::cout << std::setw(2) << (t == 0 ? "-" : std::to_string(t));
+            else if (t > 0)
                 std::cout << " " << t;
             else
                 std::cout << "  ";
@@ -456,7 +508,7 @@ void BlueprintLayout::print() const
     std::cout << "        ";
     for (int x = min_x; x <= max_x; ++x)
     {
-        std::cout << " " << (x % 10);
+        std::cout << " " << std::abs(x % 10);
     }
     std::cout << "\n";
 
@@ -505,7 +557,7 @@ void BlueprintLayout::print() const
     std::cout << "        ";
     for (int x = min_x; x <= max_x; ++x)
     {
-        std::cout << " " << (x % 10);
+        std::cout << " " << std::abs(x % 10);
     }
     std::cout << "\n";
 
@@ -537,6 +589,11 @@ void BlueprintLayout::print() const
                       << " | Utilization: " << std::round(e.utilization * 100) << '%';
         std::cout << "\n";
     }
+    for (const auto *piece : visible_depot_bus)
+        print_depot_piece(*piece);
+    if (std::any_of(conveyor_cells.begin(), conveyor_cells.end(),
+                    [&](const auto &entry) { return depot_tiles.count(entry.first); }))
+        std::cout << "  Colored routes on the Depot Bus background are overhead pipes.\n";
     if (!startup_items.empty())
     {
         std::cout << "  Initial stock required to start recycling loops:";
@@ -765,13 +822,10 @@ void Solver::display_area_layouts()
         if (W_a <= 0 || H_a <= 0)
             continue;
 
-        struct CellInfo
-        {
-            int bg = -1;
-            int fg = 16;
-            std::string text = " ·";
-        };
-        std::map<std::pair<int, int>, CellInfo> grid;
+        std::map<Cell, CellInfo> grid;
+        std::set<Cell> depot_tiles;
+        for (const auto &piece : areas_[a].depot_bus)
+            stamp_depot_piece(piece, grid, depot_tiles);
         std::map<std::pair<int, int>, int> conveyor_cells;
         std::map<std::pair<int, int>, std::string> conveyor_items;
 
@@ -901,7 +955,7 @@ void Solver::display_area_layouts()
             }
         }
 
-        if (active_count == 0)
+        if (active_count == 0 && depot_tiles.empty())
         {
             std::cout << "\n\033[1;36m========================================="
                          "========"
@@ -918,11 +972,12 @@ void Solver::display_area_layouts()
         // Stamp conveyors on grid
         for (const auto &[cell, mask] : conveyor_cells)
         {
-            if (grid.count(cell))
+            const bool over_depot = depot_tiles.count(cell);
+            if (!over_depot && grid.count(cell))
                 continue;
 
             CellInfo ci;
-            ci.bg = -1;
+            ci.bg = over_depot ? grid.at(cell).bg : -1;
 
             std::string item = "";
             auto it_item = conveyor_items.find(cell);
@@ -1102,6 +1157,11 @@ void Solver::display_area_layouts()
                       << (region_.market_region == "domain_2" ? uppercase_facility_code(code) : code)
                       << "] " << (type == "power_diffuser_2" ? "Xiranite Pylon" : type) << '\n';
         }
+        for (const auto &piece : areas_[a].depot_bus)
+            print_depot_piece(piece);
+        if (std::any_of(conveyor_cells.begin(), conveyor_cells.end(),
+                        [&](const auto &entry) { return depot_tiles.count(entry.first); }))
+            std::cout << "  Colored routes on the Depot Bus background are overhead pipes.\n";
 
         std::set<std::string> unique_area_items;
         for (const auto &[cell, item] : conveyor_items)

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "aic-planner/data/area.hpp"
 #include "aic-planner/data/facility.hpp"
 #include <map>
 #include <string>
@@ -72,6 +73,8 @@ struct BlueprintLayout
     std::vector<MaterialPhase> path_phases;
     std::string fixed_area;
     std::pair<int, int> area_origin;
+    // Shared ground facilities in the layout's coordinate frame.
+    std::vector<DepotBusPiece> depot_bus;
     std::vector<std::pair<int, int>> blocked_tiles;
     std::vector<ClimateRectangle> needed_climates, emitted_climates;
     std::vector<std::pair<int, int>> conveyor_overpasses;
@@ -80,6 +83,8 @@ struct BlueprintLayout
     bool is_conveyor_feasible = false;
 
     size_t belt_tiles() const;
+    bool overlaps_depot_bus(const std::vector<DepotBusPiece> &bus,
+                            std::pair<int, int> origin) const;
     std::pair<int, int> normalize();
     void print() const;
 };

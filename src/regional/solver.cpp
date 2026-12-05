@@ -466,6 +466,24 @@ void Solver::declare_area_constraints()
                              return eligible(product) &&
                                     product_layouts_.at(product.layout_key()).fixed_area.empty();
                          });
+        const auto &bus = areas_[a].depot_bus;
+        std::optional<NoOverlap2DConstraint> movable_bus_clearance;
+        if (!only_anchored && !bus.empty())
+        {
+            movable_bus_clearance = cp_model_.AddNoOverlap2D();
+            for (const auto &piece : bus)
+                movable_bus_clearance->AddRectangle(
+                    cp_model_.NewFixedSizeIntervalVar(LinearExpr(piece.x), piece.width),
+                    cp_model_.NewFixedSizeIntervalVar(LinearExpr(piece.y), piece.height));
+        }
+        for (size_t p = 0; p < products_.size(); ++p)
+        {
+            const auto &product = products_[p];
+            const auto &layout = product_layouts_.at(product.layout_key());
+            if (eligible(product) && !layout.fixed_area.empty() &&
+                layout.overlaps_depot_bus(bus, layout.area_origin))
+                cp_model_.AddEquality(factories_in_area_[p][a], 0);
+        }
         const auto interferes = [](const BlueprintLayout &a, const BlueprintLayout &b)
         {
             for (const auto &target : a.needed_climates)
@@ -590,6 +608,7 @@ void Solver::declare_area_constraints()
             LinearExpr bw_expr;
             LinearExpr bh_expr;
             LinearExpr attached;
+            LinearExpr movable;
             for (size_t p = 0; p < products_.size(); ++p)
             {
                 const auto &product = products_[p];
@@ -600,6 +619,8 @@ void Solver::declare_area_constraints()
                     attached += slot.is_prod[p];
                 if (!eligible(product))
                     cp_model_.AddEquality(slot.is_prod[p], 0);
+                if (movable_bus_clearance && layout.fixed_area.empty())
+                    movable += slot.is_prod[p];
                 if (!layout.fixed_area.empty())
                 {
                     cp_model_.AddEquality(slot.bx, layout.area_origin.first)
@@ -694,6 +715,14 @@ void Solver::declare_area_constraints()
             IntervalVar iy = cp_model_.NewOptionalIntervalVar(slot.by, slot.bh, end_y, slot.active);
             x_intervals.push_back(ix);
             y_intervals.push_back(iy);
+            if (movable_bus_clearance)
+            {
+                const auto present = cp_model_.NewBoolVar();
+                cp_model_.AddEquality(present, movable);
+                movable_bus_clearance->AddRectangle(
+                    cp_model_.NewOptionalIntervalVar(slot.bx, slot.bw, end_x, present),
+                    cp_model_.NewOptionalIntervalVar(slot.by, slot.bh, end_y, present));
+            }
 
             if (k + 1 < area_slots_[a].size())
             {
@@ -732,10 +761,6 @@ void Solver::declare_area_constraints()
             NoOverlap2DConstraint no_overlap = cp_model_.AddNoOverlap2D();
             for (size_t i = 0; i < x_intervals.size(); ++i)
                 no_overlap.AddRectangle(x_intervals[i], y_intervals[i]);
-            for (const auto &piece : areas_[a].depot_bus)
-                no_overlap.AddRectangle(
-                    cp_model_.NewFixedSizeIntervalVar(LinearExpr(piece.x), piece.width),
-                    cp_model_.NewFixedSizeIntervalVar(LinearExpr(piece.y), piece.height));
         }
 
         for (size_t p = 0; p < products_.size(); ++p)

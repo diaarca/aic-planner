@@ -1,4 +1,5 @@
 #include "aic-planner/blueprint/blueprint_layout.hpp"
+#include <set>
 #include <algorithm>
 #include <limits>
 #include <stdexcept>
@@ -91,6 +92,40 @@ size_t BlueprintLayout::belt_tiles() const
     return length;
 }
 
+bool BlueprintLayout::overlaps_depot_bus(const std::vector<DepotBusPiece> &bus,
+                                        std::pair<int, int> origin) const
+{
+    if (bus.empty())
+        return false;
+    const auto [ox, oy] = origin;
+    std::set<std::pair<int, int>> pipe_tiles, belt_tiles;
+    for (size_t i = 0; i < conveyor_paths.size(); ++i)
+    {
+        const auto &path = conveyor_paths[i];
+        if (path.size() < 3)
+            continue;
+        auto &tiles = i < path_phases.size() && path_phases[i] != MaterialPhase::Solid
+                          ? pipe_tiles
+                          : belt_tiles;
+        tiles.insert(path.begin() + 1, path.end() - 1);
+    }
+    for (const auto &piece : bus)
+    {
+        for (const auto &entity : entities)
+            if (ox + entity.x < piece.x + piece.width && piece.x < ox + entity.x + entity.width &&
+                oy + entity.y < piece.y + piece.height && piece.y < oy + entity.y + entity.height)
+                return true;
+        for (int x = piece.x; x < piece.x + piece.width; ++x)
+            for (int y = piece.y; y < piece.y + piece.height; ++y)
+            {
+                const auto cell = std::make_pair(x - ox, y - oy);
+                if (belt_tiles.count(cell) || (conveyor_cells.count(cell) && !pipe_tiles.count(cell)))
+                    return true;
+            }
+    }
+    return false;
+}
+
 std::pair<int, int> BlueprintLayout::normalize()
 {
     if (entities.empty() && conveyor_cells.empty())
@@ -120,6 +155,11 @@ std::pair<int, int> BlueprintLayout::normalize()
             port.x -= min_x;
             port.y -= min_y;
         }
+    }
+    for (auto &piece : depot_bus)
+    {
+        piece.x -= min_x;
+        piece.y -= min_y;
     }
     decltype(conveyor_cells) shifted_cells;
     decltype(conveyor_items) shifted_items;

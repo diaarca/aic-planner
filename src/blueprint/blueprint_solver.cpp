@@ -158,9 +158,6 @@ std::optional<std::pair<int, int>> bind_layout(const BlueprintLayout &layout,
             }
     origins.insert(origins.begin(), layout.area_origin);
 
-    auto obstacles = area.depot_bus;
-    if (area.rebuilding_port)
-        obstacles.push_back(*area.rebuilding_port);
     for (const auto &origin : origins)
     {
         const int dx = origin.first, dy = origin.second;
@@ -178,22 +175,28 @@ std::optional<std::pair<int, int>> bind_layout(const BlueprintLayout &layout,
             return !points || std::find(points->begin(), points->end(), Attachment{x, y, rotation}) !=
                                   points->end();
         };
-        if (!std::all_of(network.entities.begin(), network.entities.end(), connected))
+        if (!std::all_of(network.entities.begin(), network.entities.end(), connected) ||
+            layout.overlaps_depot_bus(area.depot_bus, origin))
             continue;
-        const bool blocked = std::any_of(obstacles.begin(), obstacles.end(), [&](const auto &piece)
+        const auto contains = [&](const DepotBusPiece &piece, const Cell &cell)
+        {
+            return dx + cell.first >= piece.x && dx + cell.first < piece.x + piece.width &&
+                   dy + cell.second >= piece.y && dy + cell.second < piece.y + piece.height;
+        };
+        const auto blocks_facility = [&](const DepotBusPiece &piece)
         {
             for (const auto &entity : layout.entities)
                 if (dx + entity.x < piece.x + piece.width && piece.x < dx + entity.x + entity.width &&
                     dy + entity.y < piece.y + piece.height && piece.y < dy + entity.y + entity.height)
                     return true;
-            for (const auto &[cell, directions] : layout.conveyor_cells)
-                if (dx + cell.first >= piece.x && dx + cell.first < piece.x + piece.width &&
-                    dy + cell.second >= piece.y && dy + cell.second < piece.y + piece.height)
-                    return true;
             return false;
-        });
-        if (!blocked)
-            return Cell{dx, dy};
+        };
+        if (const auto &port = area.rebuilding_port;
+            port && (blocks_facility(*port) ||
+                     std::any_of(layout.conveyor_cells.begin(), layout.conveyor_cells.end(),
+                                 [&](const auto &entry) { return contains(*port, entry.first); })))
+            continue;
+        return origin;
     }
     return std::nullopt;
 }
@@ -650,6 +653,12 @@ bool BlueprintSolver::solve_plan(Product &product, BlueprintLayout &layout,
                 }
             layout.fixed_area = plan.area->name;
             layout.area_origin = *origin;
+            layout.depot_bus = plan.area->depot_bus;
+            for (auto &piece : layout.depot_bus)
+            {
+                piece.x -= origin->first;
+                piece.y -= origin->second;
+            }
         }
         log(LogLevel::Info, product.layout_key(), ": reusing routed layout from ",
             cached.layout.fixed_area.empty() ? "" : cached.layout.fixed_area + "/",

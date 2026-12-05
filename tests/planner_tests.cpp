@@ -867,6 +867,25 @@ void regional_model()
         {{anchor.layout_key(), corner_a}, {sibling.layout_key(), corner_b}});
     check(tile_packing.solve() && tile_packing.objective_value() == 1,
           "Anchored layouts cannot share an occupied extraction or route tile");
+
+    corner_b.entities.pop_back();
+    areas[0].depot_bus = {{"log_hongs_bus_source", 1, 0, 0, 1, 1}};
+    corner_a.conveyor_cells[{1, 0}] = CONV_WEST | CONV_EAST;
+    corner_a.conveyor_paths = {{{0, 0}, {1, 0}, {2, 0}}};
+    corner_a.path_phases = {MaterialPhase::Gas};
+    const auto solve_over_depot = [&]
+    {
+        tile_packing.set_blueprint_layouts(
+            {{anchor.layout_key(), corner_a}, {sibling.layout_key(), corner_b}});
+        check(tile_packing.solve(), "Regional Depot Bus fixture must solve");
+        return tile_packing.objective_value();
+    };
+    check(solve_over_depot() == 2, "Regional packing allows a pipe above a fixed Depot Bus");
+    corner_a.path_phases.front() = MaterialPhase::Solid;
+    check(solve_over_depot() == 1, "Regional packing rejects a belt on a fixed Depot Bus");
+    corner_a.path_phases.front() = MaterialPhase::Liquid;
+    corner_a.entities.push_back(occupy(1, 0));
+    check(solve_over_depot() == 1, "Regional packing rejects a facility on a fixed Depot Bus");
 }
 
 void regional_depot_plant_supply()
@@ -1086,6 +1105,28 @@ void wuling(const std::filesystem::path &root)
               crossing.pipe_belt_crossings.size() == 1,
           "A supported elevated pipe can cross a straight belt");
 
+    BlueprintLayout over_depot;
+    over_depot.depot_bus = {{"log_hongs_bus", 1, 0, 0, 1, 1}};
+    over_depot.entities = {terminal(0, 0, false, TransportMedium::Pipe, 1, 0),
+                           terminal(3, 0, true, TransportMedium::Pipe, -1, 0)};
+    std::vector<StreamLink> depot_link{{0, 0, 1, 0, "feed", 0.1, {}, MaterialPhase::Gas}};
+    for (const auto phase : {MaterialPhase::Gas, MaterialPhase::Liquid})
+    {
+        depot_link.front().phase = phase;
+        check(route_conveyors(over_depot, depot_link, 4, 1).feasible &&
+                  over_depot.conveyor_cells.count({1, 0}),
+              "Gas and liquid can route above a Depot Bus tile at a port approach");
+    }
+    over_depot.blocked_tiles = {{2, 0}};
+    check(!route_conveyors(over_depot, depot_link, 4, 1).feasible,
+          "Other fixed infrastructure still blocks overhead pipes");
+    over_depot.blocked_tiles.clear();
+    depot_link.front().phase = MaterialPhase::Solid;
+    for (auto &entity : over_depot.entities)
+        entity.ports.front().type = TransportMedium::Solid;
+    check(!route_conveyors(over_depot, depot_link, 4, 1).feasible,
+          "A Depot Bus tile blocks a solid belt");
+
     auto data = Dataset::load(root / "tests/fixtures/wuling");
     auto &area = data.areas.front();
     check(data.products.size() == 12 && area.depot_bus.size() == 3,
@@ -1109,6 +1150,19 @@ void wuling(const std::filesystem::path &root)
               std::count(layout.path_phases.begin(), layout.path_phases.end(),
                          MaterialPhase::Liquid) == 2,
           "Wuling layout must include both physical liquid routes");
+    const auto matches_depot = [](const BlueprintLayout &blueprint, const Area &host)
+    {
+        return blueprint.depot_bus.size() == host.depot_bus.size() &&
+               std::equal(blueprint.depot_bus.begin(), blueprint.depot_bus.end(), host.depot_bus.begin(),
+                          [&](const DepotBusPiece &local, const DepotBusPiece &fixed)
+        {
+            return local.facility == fixed.facility && local.width == fixed.width &&
+                   local.height == fixed.height && local.rotation == fixed.rotation &&
+                   local.x + blueprint.area_origin.first == fixed.x &&
+                   local.y + blueprint.area_origin.second == fixed.y;
+        });
+    };
+    check(matches_depot(layout, area), "Wuling blueprints retain the fixed Depot Bus facility geometry");
     check(std::any_of(layout.entities.begin(), layout.entities.end(), [](const auto &entity)
                       { return entity.type == "power_diffuser_2" && entity.code == "XP"; }) &&
               std::all_of(layout.entities.begin(), layout.entities.end(), [](const auto &entity)
@@ -1139,7 +1193,7 @@ void wuling(const std::filesystem::path &root)
               reused.fixed_area == shifted.name &&
               reused.area_origin.first == layout.area_origin.first + 3 &&
               reused.area_origin.second == layout.area_origin.second &&
-              reused.conveyor_paths == layout.conveyor_paths,
+              reused.conveyor_paths == layout.conveyor_paths && matches_depot(reused, shifted),
           "Reuse one Wuling route at a translated set of physical connections");
     auto shifted_bus = shifted;
     shifted_bus.name = "misaligned";

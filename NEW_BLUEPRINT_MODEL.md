@@ -42,6 +42,8 @@ Row expansion rejects placements where the number of belts that must cross a hor
 
 The negotiated-congestion router uses A* over tile coordinates, layer, and incoming direction. Manhattan distance times the cheapest possible step cost is its heuristic. Costs account for bends, bridge use, occupancy, and congestion history. Routes respect machine footprints, endpoint approach, and phase-specific crossing rules. The router reroutes contested streams and can try alternate combinations for residual conflicts. An unresolved route returns conflict information to placement, which can move facilities, clear routing space, or try a different port or pose. [Routing implementation](src/blueprint/conveyor_router.cpp)
 
+In Wuling, configured Depot Bus pieces are shared ground facilities. Their footprints block facility placement and solid routes. Liquid and gas pipe routes may use the tiles above the bus, including at a port approach. The blueprint map shows nearby bus pieces as context for its loaders, unloaders, and pipes.
+
 ## Power coverage
 
 A CP-SAT set-cover pass places pylons after routing. A facility is covered when its footprint intersects a pylon's supply rectangle. Candidate pylons clear routes and facility footprints. The objective favors fewer pylons inside the existing bounds. Valley IV uses the Electric Pylon, which covers 12×12 tiles with its footprint included. Wuling defaults to the Xiranite Pylon. Wire connections to the external grid are handled in game. [Power coverage implementation](src/blueprint/power_coverage.cpp)
