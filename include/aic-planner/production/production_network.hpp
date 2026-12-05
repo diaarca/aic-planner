@@ -29,6 +29,7 @@ struct FactoryEntity
     std::map<std::string, double> input_rates, output_rates;
     std::map<std::string, std::vector<int>> input_ports, output_ports;
     const AreaSource *site = nullptr;
+    bool external_pipe_source = false;
     const AreaClimate *climate = nullptr;
     int climate_provider = -1;
     bool climate_feed = false;

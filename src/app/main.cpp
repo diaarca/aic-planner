@@ -57,7 +57,7 @@ void select_target(Dataset &data, const CliOptions &options, const RecipeGraph &
 }
 
 void validate_production(const Dataset &data, const std::vector<const Area *> &area_contexts,
-                         bool depot_plants, bool wuling, PlannerProfile *profile)
+                         bool depot_plants, bool depot_components, bool wuling, PlannerProfile *profile)
 {
     const auto validate_plan = [&](const auto &validate, const Product &product, const Area *area,
                                    std::set<std::string> active) -> void
@@ -67,15 +67,18 @@ void validate_production(const Dataset &data, const std::vector<const Area *> &a
         const RecipeGraph candidate(data.facilities, data.region.resources, data.automatic_recipes,
                                     area, profile);
         const auto inputs =
-            product.rebuilding ? std::set<std::string>{} : candidate.depot_inputs_for(product.name);
+            product.rebuilding && !depot_components
+                ? std::set<std::string>{}
+                : candidate.depot_inputs_for(product.name, depot_components ? &data.areas : nullptr);
         ProductionPlan plan;
         try
         {
-            plan = candidate.plan_target(product.name, {}, depot_plants);
+            plan = candidate.plan_target(product.name, {}, depot_plants, false,
+                                         depot_components ? inputs : std::set<std::string>{});
         }
         catch (const std::invalid_argument &)
         {
-            if (inputs.empty())
+            if (depot_components || inputs.empty())
                 throw;
             plan = candidate.plan_target(product.name, {}, depot_plants, false, inputs);
         }
@@ -154,10 +157,11 @@ BlueprintPortfolio generate_blueprints(const Dataset &data, const CliOptions &op
     blueprint_options.show_production_network = options.show_production_network;
     blueprint_options.profile = profile;
     blueprint_options.depot_plants = options.depot_plants.value_or(true);
+    blueprint_options.depot_components = options.depot_components;
     blueprint_options.algorithm = options.blueprint_algorithm.value_or(
         wuling ? BlueprintAlgorithm::CpSatGrouped : BlueprintAlgorithm::RowExpansion);
     if (wuling && blueprint_options.algorithm == BlueprintAlgorithm::RowExpansion)
-        throw std::invalid_argument("Wuling requires CP-SAT placement");
+        throw std::invalid_argument("Wuling requires placement with area-local logistics");
     std::vector<std::unique_ptr<BlueprintSolver>> blueprint_solvers;
     for (const auto *area : area_contexts)
     {
@@ -183,7 +187,7 @@ BlueprintPortfolio generate_blueprints(const Dataset &data, const CliOptions &op
     const auto generate = [&](const Product &target, bool reuse_only)
     {
         bool target_exported = false;
-        const auto save = [&](Product product, BlueprintLayout layout)
+        const auto save = [&](Product product, BlueprintLayout layout, const Area *area)
         {
             const bool new_target = generated.insert(target.layout_key()).second;
             if (inspect_blueprints)
@@ -196,6 +200,9 @@ BlueprintPortfolio generate_blueprints(const Dataset &data, const CliOptions &op
                 for (const auto &[item, rate] : product.depot_intermediate_rates)
                     log(LogLevel::Info, product.layout_key(), ": unload ", rate, " x ", item,
                         " per minute from the depot per factory");
+                for (const auto &[item, rate] : product.area_supply_rates)
+                    log(LogLevel::Info, product.layout_key(), ": supply ", rate, " x ", item,
+                        " per minute from area conduits per factory");
             }
             else if (new_target)
                 log(LogLevel::Info, "Blueprint progress: ", generated.size(), "/",
@@ -218,6 +225,18 @@ BlueprintPortfolio generate_blueprints(const Dataset &data, const CliOptions &op
                 {
                     log(LogLevel::Error, "Could not export ", product.name, ": ", error.what());
                 }
+            auto sites = std::move(layout.alternate_sites);
+            for (size_t site = 0; site < sites.size(); ++site)
+            {
+                auto alternate = layout;
+                if (sites[site].half_turn)
+                    alternate.rotate_half_turn();
+                alternate.bind_to_area(*area, sites[site].origin);
+                auto candidate = product;
+                candidate.site_variant = static_cast<int>(site) + 1;
+                portfolio.layouts.emplace(candidate.layout_key(), std::move(alternate));
+                portfolio.products.push_back(std::move(candidate));
+            }
             portfolio.layouts.emplace(product.layout_key(), std::move(layout));
             portfolio.products.push_back(std::move(product));
         };
@@ -238,11 +257,11 @@ BlueprintPortfolio generate_blueprints(const Dataset &data, const CliOptions &op
                     log(LogLevel::Warning, "Skipping ", product.layout_key(), ": ", error.what());
                 continue;
             }
-            save(product, std::move(layout));
+            save(product, std::move(layout), area_contexts[index]);
             if (wuling && !reuse_only)
                 for (auto &[candidate, alternative] :
                      blueprint_solvers[index]->solve_alternatives(product))
-                    save(std::move(candidate), std::move(alternative));
+                    save(std::move(candidate), std::move(alternative), area_contexts[index]);
         }
     };
     for (const auto &target : data.products)
@@ -345,8 +364,11 @@ void report_profile(const PlannerProfile &profile)
         report_detail("  Placement model construction (CP-SAT)",
                       profile[ProfileStage::BlueprintPlacementModel]);
         const std::pair<ProfileStage, const char *> placement_stages[] = {
+            {ProfileStage::BlueprintPlacementGreedy, "  Facility placement (greedy)"},
             {ProfileStage::BlueprintPlacementRowExpansion, "  Facility placement (row-expansion)"},
             {ProfileStage::BlueprintPlacementCpSatGrouped, "  Facility placement (cp-sat-grouped)"},
+            {ProfileStage::BlueprintPlacementCpSatCompactProbe,
+             "  Facility placement (CP-SAT compact probe)"},
             {ProfileStage::BlueprintPlacementCpSat, "  Facility placement (cp-sat)"},
         };
         bool placement_measured = false;
@@ -412,6 +434,8 @@ int run_planner(const CliOptions &options, PlannerProfile *profile)
             std::cout << product.name << ": " << product.value << '\n';
         return 0;
     }
+    if (options.depot_components && !wuling)
+        throw std::invalid_argument("--depot-components requires Wuling Depot Bus logistics");
     if (area_contexts.empty())
         throw std::invalid_argument(
             "Wuling areas.json needs an area with pac_width and pac_height");
@@ -430,8 +454,8 @@ int run_planner(const CliOptions &options, PlannerProfile *profile)
     }
     if (options.command == Command::Validate)
     {
-        validate_production(data, area_contexts, options.depot_plants.value_or(true), wuling,
-                            profile);
+        validate_production(data, area_contexts, options.depot_plants.value_or(true),
+                            options.depot_components, wuling, profile);
         return 0;
     }
     const auto portfolio = generate_blueprints(data, options, area_contexts, wuling, profile);

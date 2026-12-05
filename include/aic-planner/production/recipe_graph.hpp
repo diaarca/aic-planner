@@ -42,6 +42,7 @@ struct ProductionPlan
     std::map<std::string, MaterialPhase> phases;
     const Area *area = nullptr;
     std::map<std::string, const Facility *> source_facilities;
+    const Facility *movable_conduit_outlet = nullptr;
     const Facility *disperser = nullptr;
     const Facility *projector = nullptr;
     const Facility *pipe_splitter = nullptr;
@@ -73,7 +74,8 @@ class RecipeGraph
     const Recipe *find_recipe(const std::string &item, const Facility *&facility) const;
     const Facility &facility(const std::string &name) const;
     bool is_resource(const std::string &item) const;
-    std::set<std::string> depot_inputs_for(const std::string &target) const;
+    std::set<std::string> depot_inputs_for(const std::string &target,
+                                           const std::vector<Area> *component_areas = nullptr) const;
     std::vector<SeedLoopSpec> seed_loops() const;
     ProductionPlan plan_target(const std::string &target,
                                const std::set<const Recipe *> &excluded_final = {},

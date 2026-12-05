@@ -35,6 +35,7 @@ struct CliOptions
     bool show_blueprints = false;
     bool blueprints_only = false;
     bool profile = false;
+    bool depot_components = false;
     std::optional<bool> depot_plants;
     double solve_seconds = 30.0;
     double placement_seconds = 2.0;

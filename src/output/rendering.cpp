@@ -653,7 +653,8 @@ void Solver::display_solution()
             if (!products_[p].candidate_area.empty())
                 std::cout << " (" << products_[p].candidate_area << ')';
             std::cout << ": " << produced << " units [" << total_factories << " factories]";
-            const auto gross = SolutionIntegerValue(response_, gross_output_[p]);
+            const auto gross = (SolutionIntegerValue(response_, scaled_gross_output_[p]) /
+                                    static_cast<double>(production_rate_scale));
             if (gross > produced)
                 std::cout << ", " << gross - produced << " additional units available in the Depot";
             std::cout << '\n';
@@ -703,7 +704,8 @@ void Solver::display_solution()
             double supply = 0;
             for (size_t p = 0; p < products_.size(); ++p)
             {
-                const auto gross = SolutionIntegerValue(response_, gross_output_[p]);
+                const auto gross = (SolutionIntegerValue(response_, scaled_gross_output_[p]) /
+                                    static_cast<double>(production_rate_scale));
                 const auto &product = products_[p];
                 if (!product.rebuilding && product.name == item)
                     supply += gross - SolutionIntegerValue(response_, qty_produced_[p]);
@@ -752,7 +754,13 @@ void Solver::display_solution()
                 std::cout << "  Depot length used: " << used_depot << " / "
                           << areas_[a].pac_depot_width + areas_[a].pac_depot_height << std::endl;
             else
-                std::cout << "  Depot Bus frontage used: " << used_depot << " tiles\n";
+            {
+                std::set<Cell> attachment_tiles;
+                for (const auto &[x, y, rotation] : depot_attachments(areas_[a], 1))
+                    attachment_tiles.emplace(x, y);
+                std::cout << "  Depot Bus frontage used: " << used_depot << " / "
+                          << attachment_tiles.size() << " attachment tiles\n";
+            }
         }
     }
 
@@ -784,7 +792,8 @@ void Solver::display_solution()
         {
             if (products_[p].mineral_consumption.count(mineral.name))
                 total_consumed += products_[p].mineral_consumption.at(mineral.name) *
-                                  SolutionIntegerValue(response_, gross_output_[p]);
+                                  (SolutionIntegerValue(response_, scaled_gross_output_[p]) /
+                                    static_cast<double>(production_rate_scale));
         }
         for (size_t fu = 0; fu < fuels_.size(); ++fu)
         {
@@ -852,128 +861,128 @@ void Solver::display_area_layouts()
         int active_count = 0;
         std::vector<std::string> placed_summary;
 
-        if (a < area_slots_.size())
+        const auto draw = [&](size_t p_idx, int bx, int by, int bw, int bh, int rot)
         {
-            for (size_t k = 0; k < area_slots_[a].size(); ++k)
+            ++active_count;
+            const auto &layout = product_layouts_.at(products_[p_idx].layout_key());
+            int W_0 = layout.bounding_width;
+            int H_0 = layout.bounding_height;
+
+            placed_summary.push_back(products_[p_idx].name + " [" +
+                                     std::to_string(bw) + "x" + std::to_string(bh) + " @ (" +
+                                     std::to_string(bx) + "," + std::to_string(by) +
+                                     ") rot:" + std::to_string(rot) + "°]");
+
+            // Place entities
+            for (const auto &entity : layout.entities)
             {
-                const auto &slot = area_slots_[a][k];
-                if (!SolutionBooleanValue(response_, slot.active))
-                    continue;
+                const auto placed = rotate_entity(entity, W_0, H_0, rot);
+                const int gx = bx + placed.x, gy = by + placed.y;
+                const int ew = placed.width, eh = placed.height;
+                int cy = gy + eh / 2;
+                int fg = (entity.color_code == 33 || entity.color_code == 160 ||
+                          entity.color_code == 34)
+                             ? 15
+                             : 16;
 
-                active_count++;
-                int p_idx = -1;
-                for (size_t p = 0; p < products_.size(); ++p)
+                for (int dy = 0; dy < eh; ++dy)
                 {
-                    if (SolutionBooleanValue(response_, slot.is_prod[p]))
+                    for (int dx = 0; dx < ew; ++dx)
                     {
-                        p_idx = p;
-                        break;
-                    }
-                }
-                if (p_idx < 0)
-                    continue;
-
-                int rot = 0;
-                for (int r : {0, 90, 180, 270})
-                {
-                    if (SolutionBooleanValue(response_, slot.is_rot.at(r)))
-                    {
-                        rot = r;
-                        break;
+                        int cur_x = gx + dx;
+                        int cur_y = gy + dy;
+                        CellInfo ci;
+                        ci.bg = entity.color_code;
+                        ci.fg = fg;
+                        ci.text = cur_y == cy ? facility_label_cell(entity.code, ew, dx) : "  ";
+                        grid[{cur_x, cur_y}] = ci;
                     }
                 }
 
-                int bx = SolutionIntegerValue(response_, slot.bx);
-                int by = SolutionIntegerValue(response_, slot.by);
-                int bw = SolutionIntegerValue(response_, slot.bw);
-                int bh = SolutionIntegerValue(response_, slot.bh);
-
-                const auto &layout = product_layouts_.at(products_[p_idx].layout_key());
-                int W_0 = layout.bounding_width;
-                int H_0 = layout.bounding_height;
-
-                placed_summary.push_back(products_[p_idx].name + " [" +
-                                         std::to_string(bw) + "x" + std::to_string(bh) + " @ (" +
-                                         std::to_string(bx) + "," + std::to_string(by) +
-                                         ") rot:" + std::to_string(rot) + "°]");
-
-                // Place entities
-                for (const auto &entity : layout.entities)
+                // Place ports
+                for (const auto &p : entity.ports)
                 {
-                    const auto placed = rotate_entity(entity, W_0, H_0, rot);
-                    const int gx = bx + placed.x, gy = by + placed.y;
-                    const int ew = placed.width, eh = placed.height;
-                    int cy = gy + eh / 2;
-                    int fg = (entity.color_code == 33 || entity.color_code == 160 ||
-                              entity.color_code == 34)
-                                 ? 15
-                                 : 16;
-
-                    for (int dy = 0; dy < eh; ++dy)
+                    const auto placed_port = rotate_port(p, W_0, H_0, rot);
+                    const int rfx = placed_port.fx, rfy = placed_port.fy;
+                    const int port_gx = bx + placed_port.x, port_gy = by + placed_port.y;
+                    CellInfo &pci = grid[{port_gx, port_gy}];
+                    if (!p.item.empty())
                     {
-                        for (int dx = 0; dx < ew; ++dx)
-                        {
-                            int cur_x = gx + dx;
-                            int cur_y = gy + dy;
-                            CellInfo ci;
-                            ci.bg = entity.color_code;
-                            ci.fg = fg;
-                            ci.text = cur_y == cy ? facility_label_cell(entity.code, ew, dx) : "  ";
-                            grid[{cur_x, cur_y}] = ci;
-                        }
+                        pci.fg = get_item_color(p.item);
                     }
-
-                    // Place ports
-                    for (const auto &p : entity.ports)
+                    if (p.is_input)
                     {
-                        const auto placed_port = rotate_port(p, W_0, H_0, rot);
-                        const int rfx = placed_port.fx, rfy = placed_port.fy;
-                        const int port_gx = bx + placed_port.x, port_gy = by + placed_port.y;
-                        CellInfo &pci = grid[{port_gx, port_gy}];
-                        if (!p.item.empty())
-                        {
-                            pci.fg = get_item_color(p.item);
-                        }
-                        if (p.is_input)
-                        {
-                            if (rfy == 1)
-                                pci.text = "▼ ";
-                            else if (rfy == -1)
-                                pci.text = "▲ ";
-                            else if (rfx == 1)
-                                pci.text = "◄ ";
-                            else if (rfx == -1)
-                                pci.text = "► ";
-                        }
-                        else
-                        {
-                            if (rfy == 1)
-                                pci.text = "▲ ";
-                            else if (rfy == -1)
-                                pci.text = "▼ ";
-                            else if (rfx == 1)
-                                pci.text = "► ";
-                            else if (rfx == -1)
-                                pci.text = "◄ ";
-                        }
+                        if (rfy == 1)
+                            pci.text = "▼ ";
+                        else if (rfy == -1)
+                            pci.text = "▲ ";
+                        else if (rfx == 1)
+                            pci.text = "◄ ";
+                        else if (rfx == -1)
+                            pci.text = "► ";
                     }
-                }
-
-                // Place conveyors
-                for (const auto &[cell, mask] : layout.conveyor_cells)
-                {
-                    const auto [rcx, rcy] = rotate_cell(cell.first, cell.second, W_0, H_0, rot);
-                    const int rmask = rotate_conveyor_mask(mask, rot);
-
-                    conveyor_cells[{bx + rcx, by + rcy}] |= rmask;
-                    auto it_item = layout.conveyor_items.find(cell);
-                    if (it_item != layout.conveyor_items.end())
+                    else
                     {
-                        conveyor_items[{bx + rcx, by + rcy}] = it_item->second;
+                        if (rfy == 1)
+                            pci.text = "▲ ";
+                        else if (rfy == -1)
+                            pci.text = "▼ ";
+                        else if (rfx == 1)
+                            pci.text = "► ";
+                        else if (rfx == -1)
+                            pci.text = "◄ ";
                     }
                 }
             }
+
+            // Place conveyors
+            for (const auto &[cell, mask] : layout.conveyor_cells)
+            {
+                const auto [rcx, rcy] = rotate_cell(cell.first, cell.second, W_0, H_0, rot);
+                const int rmask = rotate_conveyor_mask(mask, rot);
+
+                conveyor_cells[{bx + rcx, by + rcy}] |= rmask;
+                auto it_item = layout.conveyor_items.find(cell);
+                if (it_item != layout.conveyor_items.end())
+                {
+                    conveyor_items[{bx + rcx, by + rcy}] = it_item->second;
+                }
+            }
+        };
+
+        if (area_slots_[a].empty())
+        {
+            for (size_t p = 0; p < products_.size(); ++p)
+                if (SolutionIntegerValue(response_, factories_in_area_[p][a]) > 0)
+                {
+                    const auto &layout = product_layouts_.at(products_[p].layout_key());
+                    draw(p, layout.area_origin.first, layout.area_origin.second,
+                         layout.bounding_width, layout.bounding_height, 0);
+                }
         }
+        else
+            for (const auto &slot : area_slots_[a])
+            {
+                if (!SolutionBooleanValue(response_, slot.active))
+                    continue;
+
+                size_t p = 0;
+                while (p < products_.size() && !SolutionBooleanValue(response_, slot.is_prod[p]))
+                    ++p;
+                if (p == products_.size())
+                    continue;
+
+                int rotation = 0;
+                for (const int r : {0, 90, 180, 270})
+                    if (SolutionBooleanValue(response_, slot.is_rot.at(r)))
+                    {
+                        rotation = r;
+                        break;
+                    }
+                draw(p, SolutionIntegerValue(response_, slot.bx),
+                     SolutionIntegerValue(response_, slot.by), SolutionIntegerValue(response_, slot.bw),
+                     SolutionIntegerValue(response_, slot.bh), rotation);
+            }
 
         if (active_count == 0 && depot_tiles.empty())
         {

@@ -5,6 +5,7 @@ set(PLANNER_LIB_SOURCES
     blueprint/blueprint_solver.cpp
     blueprint/conveyor_router.cpp
     blueprint/placement/cp_sat.cpp
+    blueprint/placement/greedy.cpp
     blueprint/placement/row_expansion.cpp
     blueprint/plant_module.cpp
     blueprint/power_coverage.cpp

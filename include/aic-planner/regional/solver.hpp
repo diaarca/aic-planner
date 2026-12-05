@@ -42,6 +42,8 @@ class Solver
     double time_limit_seconds_ = 30.0;
     void instantiate_variables();
     void instantiate_area_slots();
+    bool eligible_in_area(const Product &product, size_t area) const;
+    void constrain_anchored_area(size_t area);
     void declare_constraints();
     void declare_production_constraints();
     void declare_area_constraints();
@@ -60,7 +62,8 @@ class Solver
     operations_research::sat::CpModelBuilder cp_model_;
     operations_research::sat::CpSolverResponse response_;
     std::vector<operations_research::sat::IntVar> qty_produced_;
-    std::vector<operations_research::sat::LinearExpr> gross_output_;
+    static constexpr int64_t production_rate_scale = 1'000'000;
+    std::vector<operations_research::sat::LinearExpr> scaled_gross_output_;
     std::vector<std::vector<operations_research::sat::IntVar>> factories_in_area_;
     std::vector<operations_research::sat::IntVar> num_batteries_active_;
     int64_t obj_scale_factor_;

@@ -122,10 +122,9 @@ LayoutSignature layout_signature(const FactoryNetwork &network, const Production
     return signature;
 }
 
-std::optional<std::pair<int, int>> bind_layout(const BlueprintLayout &layout,
-                                              const FactoryNetwork &network,
-                                              const Area &area, int loader_width,
-                                              int grid_width, int grid_height)
+std::vector<std::pair<int, int>>
+compatible_origins(const BlueprintLayout &layout, const FactoryNetwork &network, const Area &area,
+                   int loader_width, int grid_width, int grid_height, bool all_sites = false)
 {
     using Cell = std::pair<int, int>;
     using Attachment = std::tuple<int, int, int>;
@@ -159,8 +158,12 @@ std::optional<std::pair<int, int>> bind_layout(const BlueprintLayout &layout,
             }
     origins.insert(origins.begin(), layout.area_origin);
 
+    std::vector<Cell> compatible;
+    std::set<Cell> visited;
     for (const auto &origin : origins)
     {
+        if (!visited.insert(origin).second)
+            continue;
         const int dx = origin.first, dy = origin.second;
         if (dx < 0 || dy < 0 || dx + layout.bounding_width > grid_width ||
             dy + layout.bounding_height > grid_height)
@@ -197,9 +200,11 @@ std::optional<std::pair<int, int>> bind_layout(const BlueprintLayout &layout,
                      std::any_of(layout.conveyor_cells.begin(), layout.conveyor_cells.end(),
                                  [&](const auto &entry) { return contains(*port, entry.first); })))
             continue;
-        return origin;
+        compatible.push_back(origin);
+        if (!all_sites)
+            break;
     }
-    return std::nullopt;
+    return compatible;
 }
 
 void set_entity_labels(PlacedBlueprintEntity &placed, const FactoryEntity &entity)
@@ -323,6 +328,10 @@ bool BlueprintSolver::solve(Product &product, BlueprintLayout &layout, bool reus
     if (!options_.local_area)
         return solve_plan(product, layout, graph_.plan_target(product.name, {}, options_.depot_plants),
                           reuse_only);
+    const auto component_inputs =
+        options_.depot_components
+            ? graph_.depot_inputs_for(product.name, &areas_)
+            : std::set<std::string>{};
     std::set<const Recipe *> excluded;
     std::string failure;
     bool attempted_pipe_network = false;
@@ -335,7 +344,8 @@ bool BlueprintSolver::solve(Product &product, BlueprintLayout &layout, bool reus
         prepared_alternative = true;
         try
         {
-            alternative = graph_.plan_target(product.name, {}, options_.depot_plants, true);
+            alternative = graph_.plan_target(product.name, {}, options_.depot_plants, true,
+                                             component_inputs);
         }
         catch (const std::invalid_argument &error)
         {
@@ -355,7 +365,7 @@ bool BlueprintSolver::solve(Product &product, BlueprintLayout &layout, bool reus
             return false;
         }
     };
-    if (!product.rebuilding && !options_.local_area->depot_bus.empty())
+    if (!options_.depot_components && !product.rebuilding && !options_.local_area->depot_bus.empty())
     {
         const auto depot_inputs = graph_.depot_inputs_for(product.name);
         const bool shared_refinery = product.internal_supply_only && product.name == "cuprium";
@@ -363,13 +373,9 @@ bool BlueprintSolver::solve(Product &product, BlueprintLayout &layout, bool reus
         {
             std::vector<int> batch_sizes{1};
             if (shared_refinery)
-            {
-                double water = 0;
-                for (const auto &source : options_.local_area->sources)
-                    if (source.item == "item_liquid_water")
-                        water += source.limit;
-                batch_sizes = water >= 120 ? std::vector<int>{4, 2} : std::vector<int>{2};
-            }
+                batch_sizes = options_.local_area->source_limit("item_liquid_water") >= 120
+                                  ? std::vector<int>{4, 2}
+                                  : std::vector<int>{2};
             for (const int final_instances : batch_sizes)
             {
                 std::set<const Recipe *> excluded_split;
@@ -399,7 +405,8 @@ bool BlueprintSolver::solve(Product &product, BlueprintLayout &layout, bool reus
         ProductionPlan plan;
         try
         {
-            plan = graph_.plan_target(product.name, excluded, options_.depot_plants);
+            plan = graph_.plan_target(product.name, excluded, options_.depot_plants, false,
+                                      component_inputs);
         }
         catch (const std::invalid_argument &error)
         {
@@ -470,6 +477,9 @@ BlueprintSolver::solve_alternatives(const Product &product)
         return std::make_tuple(rates(plan.external_rates), rates(plan.coproduct_rates),
                                std::llround(plan.target_rate * 1000000));
     };
+    const auto depot_inputs = options_.depot_components
+                                  ? graph_.depot_inputs_for(product.name, &areas_)
+                                  : base.depot_intermediates;
     std::set<decltype(material_bill(base))> tried{material_bill(base)};
     constexpr int max_balance_probes = 6, max_routing_probes = 2;
     int probes = 0, routes = 0;
@@ -483,7 +493,7 @@ BlueprintSolver::solve_alternatives(const Product &product)
         {
             const auto plan = graph_.plan_target(product.name, {}, options_.depot_plants,
                                                  base.compact_pipe_distribution,
-                                                 base.depot_intermediates, 1, recipe);
+                                                 depot_inputs, 1, recipe);
             if (!tried.insert(material_bill(plan)).second)
                 continue;
             ++routes;
@@ -515,6 +525,7 @@ bool BlueprintSolver::solve_plan(Product &product, BlueprintLayout &layout,
     product.mineral_consumption.clear();
     product.depot_plant_rates.clear();
     product.depot_intermediate_rates.clear();
+    product.area_supply_rates.clear();
     product.coproduct_per_unit.clear();
     product.factory_facilities.clear();
     for (const auto &[item, rate] : plan.coproduct_rates)
@@ -524,6 +535,8 @@ bool BlueprintSolver::solve_plan(Product &product, BlueprintLayout &layout,
             product.depot_plant_rates[item] = rate * 60;
         else if (plan.depot_intermediates.count(item))
             product.depot_intermediate_rates[item] = rate * 60;
+        else if (plan.movable_conduit_outlet && plan.phases.at(item) != MaterialPhase::Solid)
+            product.area_supply_rates[item] = rate * 60;
         else
             product.mineral_consumption[item] = rate / plan.target_rate;
     if (product.rebuilding && (!plan.area || !plan.area->rebuilding_port))
@@ -533,6 +546,8 @@ bool BlueprintSolver::solve_plan(Product &product, BlueprintLayout &layout,
     const bool use_depot_loader =
         plan.area && !delivery &&
         (plan.area->output_to_depot_bus ||
+         (options_.depot_components && !plan.area->depot_bus.empty() &&
+          plan.phases.at(product.name) == MaterialPhase::Solid) ||
          (product.internal_supply_only && !plan.area->depot_bus.empty()));
     StageTimer network_timer(options_.profile, ProfileStage::ProductionNetwork);
     auto network = build_factory_network(
@@ -540,7 +555,8 @@ bool BlueprintSolver::solve_plan(Product &product, BlueprintLayout &layout,
         graph_.facility(delivery ? delivery->facility
                                  : (use_depot_loader ? "loader_1" : "protocol_stash")),
         graph_.facility("unloader"), delivery);
-    if (plan.compact_pipe_distribution && plan.coproduct_rates.empty() && plan.area &&
+    if (!options_.depot_components && plan.compact_pipe_distribution &&
+        plan.coproduct_rates.empty() && plan.area &&
         !plan.area->depot_bus.empty() && network.streams.size() >= 40 &&
         transfer_depot_intermediate(network, graph_.facility("loader_1"), graph_.facility("unloader")))
         log(LogLevel::Debug, blueprint_name, ": transferring ", network.streams.back().item,
@@ -593,6 +609,9 @@ bool BlueprintSolver::solve_plan(Product &product, BlueprintLayout &layout,
                                step.recipe->ingredients.size() > 1;
                     });
 
+    const auto loader = std::find_if(entities.begin(), entities.end(), [](const auto &entity)
+                                     { return entity.type == "loader_1"; });
+    const int loader_width = loader == entities.end() ? 0 : loader->base_w;
     auto finish = [&]
     {
         const StageTimer timer(options_.profile, ProfileStage::BlueprintLayout);
@@ -622,6 +641,41 @@ bool BlueprintSolver::solve_plan(Product &product, BlueprintLayout &layout,
         if (electric_pylon_ && layout.entities.size() > entities.size())
             product.factory_facilities[electric_pylon_->name] +=
                 layout.entities.size() - entities.size();
+        if (options_.depot_components && anchored && !network.delivery && !plan.projector)
+        {
+            const auto add_sites = [&](const BlueprintLayout &pose, bool half_turn)
+            {
+                auto origins = compatible_origins(pose, network, *plan.area, loader_width,
+                                                  grid_w, grid_h, true);
+                // Spread choices along the bus so the regional solver can use several copies.
+                std::vector<std::pair<int, int>> chosen;
+                if (!half_turn)
+                    chosen.push_back(layout.area_origin);
+                while (!origins.empty() && chosen.size() < 6)
+                {
+                    const auto separation = [&](const auto &site)
+                    {
+                        int nearest = grid_w + grid_h;
+                        for (const auto &other : chosen)
+                            nearest = std::min(nearest, std::abs(site.first - other.first) +
+                                                           std::abs(site.second - other.second));
+                        return nearest;
+                    };
+                    const auto best = std::max_element(
+                        origins.begin(), origins.end(),
+                        [&](const auto &a, const auto &b) { return separation(a) < separation(b); });
+                    if (separation(*best) == 0)
+                        break;
+                    chosen.push_back(*best);
+                    layout.alternate_sites.push_back({*best, half_turn});
+                    origins.erase(best);
+                }
+            };
+            add_sites(layout, false);
+            auto turned = layout;
+            turned.rotate_half_turn();
+            add_sites(turned, true);
+        }
         if (plan.area)
             last_plan_ = plan;
         status_ = BlueprintStatus::Success;
@@ -645,26 +699,11 @@ bool BlueprintSolver::solve_plan(Product &product, BlueprintLayout &layout,
                 cached.layout.entities[cached.entity_order[i]];
         if (anchored)
         {
-            const auto loader = std::find_if(entities.begin(), entities.end(), [](const auto &entity)
-                                             { return entity.type == "loader_1"; });
-            const int loader_width = loader == entities.end() ? 0 : loader->base_w;
-            const auto origin = bind_layout(layout, network, *plan.area, loader_width, grid_w, grid_h);
-            if (!origin)
+            const auto origins =
+                compatible_origins(layout, network, *plan.area, loader_width, grid_w, grid_h);
+            if (origins.empty())
                 return false;
-            for (auto *rectangles : {&layout.needed_climates, &layout.emitted_climates})
-                for (auto &rectangle : *rectangles)
-                {
-                    rectangle.x += origin->first - layout.area_origin.first;
-                    rectangle.y += origin->second - layout.area_origin.second;
-                }
-            layout.fixed_area = plan.area->name;
-            layout.area_origin = *origin;
-            layout.depot_bus = plan.area->depot_bus;
-            for (auto &piece : layout.depot_bus)
-            {
-                piece.x -= origin->first;
-                piece.y -= origin->second;
-            }
+            layout.bind_to_area(*plan.area, origins.front());
         }
         log(LogLevel::Info, product.layout_key(), ": reusing routed layout from ",
             cached.layout.fixed_area.empty() ? "" : cached.layout.fixed_area + "/",
@@ -710,6 +749,8 @@ bool BlueprintSolver::generate_layout(const PlacementProblem &problem, const Fac
     case BlueprintAlgorithm::CpSatGrouped:
     case BlueprintAlgorithm::CpSat:
         return solve_cp_sat(problem, network, layout);
+    case BlueprintAlgorithm::Greedy:
+        return solve_greedy(problem, network, layout);
     case BlueprintAlgorithm::RowExpansion:
         if (problem.plan.area)
             throw std::invalid_argument("Row expansion requires a blueprint without area-local logistics");

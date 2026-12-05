@@ -35,8 +35,12 @@ RecipeGraph::RecipeGraph(const std::vector<Facility> &facilities,
     for (const auto &resource : resources)
         resources_.insert(resource.name);
     if (area_)
+    {
         for (const auto &source : area_->sources)
             local_limits_[source.item] += source.limit / 60;
+        if (area_->movable_conduit_outlets)
+            local_limits_["item_liquid_water"] = area_->source_limit("item_liquid_water");
+    }
     for (const auto &facility : facilities)
     {
         facilities_[facility.name] = &facility;
@@ -118,10 +122,196 @@ std::vector<SeedLoopSpec> RecipeGraph::seed_loops() const
     return result;
 }
 
-std::set<std::string> RecipeGraph::depot_inputs_for(const std::string &target) const
+std::set<std::string> RecipeGraph::depot_inputs_for(const std::string &target,
+                                                   const std::vector<Area> *component_areas) const
 {
     if (!area_ || area_->depot_bus.empty())
         return {};
+    if (component_areas)
+    {
+        std::set<std::string> crop_items;
+        for (const auto &loop : seed_loops())
+        {
+            crop_items.insert(loop.seed);
+            crop_items.insert(loop.flower);
+        }
+        if (crop_items.count(target))
+            return {};
+
+        const auto available = [&](const Recipe &recipe)
+        {
+            const auto mode = array_mode(recipe);
+            return (recipe.environment == 0 && mode.empty()) ||
+                   std::any_of(component_areas->begin(), component_areas->end(), [&](const Area &area)
+                   {
+                       return (recipe.environment == 0 || area.climates.count(recipe.environment)) &&
+                              (mode.empty() || area.array_fields.count(mode));
+                   });
+        };
+        // A common rank lets independently producible intermediates leave a
+        // recipe cycle without introducing a cycle between Depot suppliers.
+        std::map<std::string, int> depth;
+        for (const auto &item : resources_)
+            depth[item] = 0;
+        for (const auto &item : crop_items)
+            depth[item] = 0;
+        for (const auto &area : *component_areas)
+        {
+            for (const auto &source : area.sources)
+                depth[source.item] = 0;
+            if (area.movable_conduit_outlets)
+                depth["item_liquid_water"] = 0;
+        }
+        bool improved = true;
+        while (improved)
+        {
+            improved = false;
+            for (const auto &[output, choices] : recipes_)
+                for (const auto &[machine, recipe] : choices)
+                {
+                    if (!available(*recipe))
+                        continue;
+                    int next = 1;
+                    bool reachable = true;
+                    for (const auto &input : recipe->ingredients)
+                    {
+                        const auto found = depth.find(input.item);
+                        if (found == depth.end())
+                        {
+                            reachable = false;
+                            break;
+                        }
+                        next = std::max(next, found->second + 1);
+                    }
+                    const auto previous = depth.find(output);
+                    if (reachable && (previous == depth.end() || next < previous->second))
+                    {
+                        depth[output] = next;
+                        improved = true;
+                    }
+                }
+        }
+
+        // Recipes that cannot be ranked from raw supplies can still be split
+        // between strongly connected components of their dependency graph.
+        std::map<std::string, std::vector<std::string>> consumers, pipe_consumers;
+        for (const auto &[output, choices] : recipes_)
+            for (const auto &[machine, recipe] : choices)
+            {
+                for (const auto &input : recipe->ingredients)
+                {
+                    consumers[input.item].push_back(output);
+                    if (input.phase != MaterialPhase::Solid && available(*recipe))
+                        pipe_consumers[input.item].push_back(output);
+                }
+                if (machine->activation)
+                    consumers[machine->activation->item].push_back(output);
+                for (const auto &area : *component_areas)
+                    if (const auto climate = area.climates.find(recipe->environment);
+                        climate != area.climates.end())
+                        consumers[climate->second.gas].push_back(output);
+                if (!array_mode(*recipe).empty())
+                    consumers["item_gas_xiranite"].push_back(output);
+            }
+        std::set<std::string> depends_on_target;
+        const auto mark_consumers = [&](const auto &visit, const std::string &item) -> void
+        {
+            if (depends_on_target.insert(item).second)
+                for (const auto &consumer : consumers[item])
+                    visit(visit, consumer);
+        };
+        mark_consumers(mark_consumers, target);
+
+        const auto target_depth = depth.find(target);
+        const auto can_split = [&](const std::string &dependency)
+        {
+            const auto upstream = depth.find(dependency);
+            if (upstream != depth.end())
+                return target_depth == depth.end() || upstream->second < target_depth->second;
+            return target_depth == depth.end() && !depends_on_target.count(dependency);
+        };
+        std::map<std::string, std::set<std::string>> pipe_feedback;
+        const auto pipe_returns = [&](const std::string &fluid, const std::string &dependency)
+        {
+            auto [entry, inserted] = pipe_feedback.try_emplace(fluid);
+            auto &returned = entry->second;
+            if (inserted)
+            {
+                const auto follow = [&](const auto &visit, const std::string &item) -> void
+                {
+                    if (!returned.insert(item).second)
+                        return;
+                    const auto next = pipe_consumers.find(item);
+                    if (next != pipe_consumers.end())
+                        for (const auto &output : next->second)
+                            visit(visit, output);
+                };
+                follow(follow, fluid);
+            }
+            return returned.count(dependency) != 0;
+        };
+        const auto needs_feedback = [&](const std::string &item, const std::string &dependency)
+        {
+            const auto &choices = recipes_.at(item);
+            return std::all_of(choices.begin(), choices.end(), [&](const auto &choice)
+            {
+                const auto &recipe = *choice.second;
+                if (!available(recipe))
+                    return true;
+                return std::any_of(recipe.ingredients.begin(), recipe.ingredients.end(),
+                                   [&](const auto &input) { return input.item == dependency; }) &&
+                       std::any_of(recipe.products.begin(), recipe.products.end(),
+                                   [&](const auto &output)
+                                   {
+                                       return output.item != item &&
+                                              output.phase != MaterialPhase::Solid &&
+                                              pipe_returns(output.item, dependency);
+                                   });
+            });
+        };
+
+        std::set<std::string> inputs, visited, keep_local;
+        const auto collect = [&](const auto &visit, const std::string &item) -> void
+        {
+            if (!visited.insert(item).second || resources_.count(item) || !recipes_.count(item) ||
+                crop_items.count(item))
+                return;
+            for (const auto &[machine, recipe] : recipes_.at(item))
+            {
+                if (!available(*recipe))
+                    continue;
+                const auto input = [&](const std::string &dependency, MaterialPhase phase)
+                {
+                    // Preserve a solid return that closes a pipe co-product loop.
+                    // A reversible recipe alone does not force local production.
+                    if (phase == MaterialPhase::Solid && needs_feedback(item, dependency))
+                        keep_local.insert(dependency);
+                    const auto suppliers = recipes_.find(dependency);
+                    if (phase == MaterialPhase::Solid && suppliers != recipes_.end() &&
+                        !is_resource(dependency) && !crop_items.count(dependency) &&
+                        can_split(dependency) && !keep_local.count(dependency) &&
+                        std::any_of(suppliers->second.begin(), suppliers->second.end(),
+                                    [&](const auto &choice) { return available(*choice.second); }))
+                        inputs.insert(dependency);
+                    else
+                        visit(visit, dependency);
+                };
+                for (const auto &ingredient : recipe->ingredients)
+                    input(ingredient.item, ingredient.phase);
+                if (machine->activation)
+                    input(machine->activation->item, machine->activation->phase);
+                if (const auto climate = area_->climates.find(recipe->environment);
+                    climate != area_->climates.end())
+                    input(climate->second.gas, MaterialPhase::Gas);
+                if (!array_mode(*recipe).empty())
+                    input("item_gas_xiranite", MaterialPhase::Gas);
+            }
+        };
+        collect(collect, target);
+        for (const auto &item : keep_local)
+            inputs.erase(item);
+        return inputs;
+    }
     std::set<std::string> inputs;
     if (target == "pyrrolite_part")
         inputs.insert("hetonite");
@@ -485,8 +675,11 @@ ProductionPlan RecipeGraph::plan_target(const std::string &target,
     plan.phases = std::move(phases);
     if (area_)
     {
-        for (const auto &source : area_->sources)
-            plan.source_facilities.emplace(source.facility, &facility(source.facility));
+        if (area_->movable_conduit_outlets)
+            plan.movable_conduit_outlet = &facility("udpipe_unloader_1");
+        else
+            for (const auto &source : area_->sources)
+                plan.source_facilities.emplace(source.facility, &facility(source.facility));
         if (facilities_.count("log_pipe_splitter"))
             plan.pipe_splitter = &facility("log_pipe_splitter");
         if (facilities_.count("log_pipe_converger"))

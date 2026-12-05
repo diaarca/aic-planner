@@ -4,7 +4,7 @@
 
 Generate factory blueprints and optimize regional production for the Automated Industry Complex in **Arknights: Endfield**.
 
-The C++17 planner uses OR-Tools for material planning, facility placement, power coverage, and regional optimization. It uses a grid router for belts and pipes. Game data is imported separately, so planning works offline.
+The C++17 planner uses OR-Tools for material planning, power coverage, regional optimization, and CP-SAT facility placement. It also offers heuristic placement and uses a grid router for belts and pipes. Game data is imported separately, so planning works offline.
 
 ## Blueprint examples
 
@@ -112,13 +112,17 @@ nix shell nixpkgs#samply -c samply record ./build/bin/aic_planner --no-layouts d
 
 `--validate` checks inputs and material balances without running placement. Invalid datasets and unsupported explicitly selected recipe chains fail validation. With automatic recipes, unsupported targets are reported and counted. Ordinary planning skips unsupported targets and fails if no blueprint can be generated or the regional solve fails. Use `--blueprints-only` to require successful placement and routing for every requested target.
 
-Valley IV defaults to row expansion. Wuling defaults to grouped CP-SAT and requires a CP-SAT mode for its area-local logistics. Both regions default to standalone crop loops that supply factories through the regional Depot.
+Valley IV defaults to row expansion. Wuling defaults to grouped CP-SAT and also supports the experimental greedy placer. Both regions default to standalone crop loops that supply factories through the regional Depot.
 
 - `--blueprint-algorithm row-expansion` packs dependency levels with minimal spacing and adds vertical room for belts and pylons before widening. It can retry unused ports and use routing conflicts to choose which gaps to expand.
-- `--blueprint-algorithm cp-sat` starts with the general CP-SAT placement search. `--blueprint-algorithm cp-sat-grouped` first searches with facilities grouped by dependency level to reduce the search space. It falls back to the general search when needed.
+- `--blueprint-algorithm cp-sat` uses general CP-SAT placement. `--blueprint-algorithm cp-sat-grouped` also tries grouping facilities by dependency level before general placement.
+- `--blueprint-algorithm greedy` tries a bounded series of fast grid placements using port distance, footprint, and clearance. It supports area-local Depot Bus attachments and conduits. Embedded crop modules and Array projectors use CP-SAT placement. Routing and power coverage are checked for every accepted blueprint.
 - `--depot-plants` selects standalone crop supply explicitly. `--embedded-plants` puts plant loops inside the factories that consume them.
+- `--depot-components` splits Wuling production into Depot-linked factories for solid intermediates. Each routed component can serve multiple chains, and the regional solver chooses its bus position and number of copies. [Wuling component factories](docs/WULING.md#depot-component-factories)
 
-For eligible movable layouts, the planner closes gaps by shortening straight belts across empty grid lines. `--compact-seconds` gives those searches extra time to improve a feasible layout. CP-SAT prioritizes footprint area and then belt length. Row expansion prioritizes width along the depot edge, then area and belt length. The regional solver uses the selected dimensions.
+For area-anchored networks with up to 12 material streams, both CP-SAT modes first try a short search that minimizes facility bounds and Manhattan distances between ports. The search relaxes uniform spacing and grouped orientations. The planner accepts a candidate after routing and power checks and continues with the regular search if the attempt runs out of time or fails those checks. The profiler reports this search as `CP-SAT compact probe`.
+
+For eligible movable layouts, the planner closes gaps by shortening straight belts across empty grid lines. `--compact-seconds` gives those searches extra time to improve a feasible layout. Greedy and CP-SAT prioritize footprint area and then transport tiles. Greedy can use the extra time to test more grid placements, including in anchored areas. Row expansion prioritizes width along the depot edge, then area and belt length. The regional solver uses the selected dimensions.
 
 During a run, products with matching facility geometry and transport connections can share a routed layout. Each product keeps its own recipes, item labels, throughput, and startup stock. Wuling can also reuse that geometry across areas when it fits their conduit outlets and Depot Bus. The regional optimizer compares the primary recipe plan and any routed resource alternatives.
 
@@ -199,7 +203,7 @@ With depot plant supply, the regional solver places enough standalone loops to c
 
 One HC Valley Battery factory needs 50 Sandleaf/min to produce six batteries per minute, so it requires two 30/min Sandleaf loops. `--blueprints-only` generates both blueprint types and reports the consumer's input rate. `--export-enkad` includes the crop-loop files and configures the plants on the consuming unloaders.
 
-Material-balance optimization, facility rounding, placement, and routing generate candidate factory designs. A regional `OPTIMAL` result is scoped to those candidates. Regional optimization defaults to 30 seconds and reports `FEASIBLE` when it finds a solution without proving optimality. Increase the budget with `--solve-seconds 120`. See the [model and architecture overview](MODEL.md) for the solver stages and how to diagnose failures.
+Material-balance optimization, facility rounding, placement, and routing generate candidate factory designs. A regional `OPTIMAL` result is scoped to those candidates. Regional optimization defaults to 30 seconds. It reports `FEASIBLE` when it has a plan but has yet to prove optimality, and `UNKNOWN` when search stops without a plan or proof of infeasibility. Increase the search budget with `--solve-seconds 120`. Areas with only fixed-site candidates solve directly over those sites. See the [model and architecture overview](MODEL.md) for the solver stages and how to diagnose failures.
 
 ## Contributing and license
 

@@ -55,6 +55,12 @@ struct ClimateRectangle
     int x, y, width, height; // Area coordinates.
 };
 
+struct BlueprintSite
+{
+    std::pair<int, int> origin;
+    bool half_turn;
+};
+
 struct BlueprintLayout
 {
     std::string product_name;
@@ -73,6 +79,7 @@ struct BlueprintLayout
     std::vector<MaterialPhase> path_phases;
     std::string fixed_area;
     std::pair<int, int> area_origin;
+    std::vector<BlueprintSite> alternate_sites;
     // Shared ground facilities in the layout's coordinate frame.
     std::vector<DepotBusPiece> depot_bus;
     std::vector<std::pair<int, int>> blocked_tiles;
@@ -86,6 +93,8 @@ struct BlueprintLayout
     bool overlaps_depot_bus(const std::vector<DepotBusPiece> &bus,
                             std::pair<int, int> origin) const;
     std::pair<int, int> normalize();
+    void rotate_half_turn();
+    void bind_to_area(const Area &area, std::pair<int, int> origin);
     void print() const;
 };
 
