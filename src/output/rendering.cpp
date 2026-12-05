@@ -756,6 +756,26 @@ void Solver::display_solution()
         }
     }
 
+    if (std::any_of(areas_.begin(), areas_.end(),
+                    [](const Area &area) { return !area.depot_limits.empty(); }))
+    {
+        std::cout << "\n--- Depot Facility Limits ---\n";
+        for (size_t a = 0; a < areas_.size(); ++a)
+            for (const auto &[facility, limit] : areas_[a].depot_limits)
+            {
+                auto used = areas_[a].installed_facility_count(facility);
+                for (size_t p = 0; p < products_.size(); ++p)
+                {
+                    const auto found = products_[p].factory_facilities.find(facility);
+                    if (found != products_[p].factory_facilities.end())
+                        used += SolutionIntegerValue(response_, factories_in_area_[p][a]) *
+                                static_cast<int64_t>(found->second);
+                }
+                std::cout << "  " << areas_[a].name << " | " << facility << " | "
+                          << used << " / " << limit << '\n';
+            }
+    }
+
     std::cout << "\n--- Mineral Consumption (usage / limit) ---" << std::endl;
     for (const auto &mineral : mineral_limits_)
     {

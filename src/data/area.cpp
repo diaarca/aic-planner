@@ -55,6 +55,20 @@ std::vector<Area> Area::read_json(const std::string &filename)
             for (const auto &piece : item.at("depot_bus"))
                 a.depot_bus.push_back(
                     {piece.at("facility"), piece.at("x"), piece.at("y"), piece.at("rotation")});
+        if (const auto limits = item.find("depot_limits"); limits != item.end())
+        {
+            if (!limits->is_object())
+                throw std::invalid_argument("depot_limits must be an object in " + a.name);
+            for (const auto &limit : limits->items())
+            {
+                const auto &value = limit.value();
+                if (!value.is_number_integer() || value.get<double>() < 0 ||
+                    value.get<double>() > 1e9)
+                    throw std::invalid_argument("Invalid Depot limit for " + limit.key() + " in " +
+                                                a.name + ": expected a nonnegative integer <= 1e9");
+                a.depot_limits.emplace(limit.key(), value.get<int>());
+            }
+        }
         if (item.contains("climates"))
             for (const auto &climate : item.at("climates"))
             {
@@ -87,6 +101,14 @@ std::vector<Area> Area::read_json(const std::string &filename)
         areas.push_back(a);
     }
     return areas;
+}
+
+int64_t Area::installed_facility_count(const std::string &facility) const
+{
+    const auto fixed = area_facilities.find(facility);
+    const auto explicit_count = fixed == area_facilities.end() ? 0 : static_cast<int64_t>(fixed->second);
+    return explicit_count + std::count_if(depot_bus.begin(), depot_bus.end(),
+                                         [&](const auto &piece) { return piece.facility == facility; });
 }
 
 void validate_area_installations(Area &area, const std::vector<Facility> &facilities)
@@ -197,6 +219,16 @@ void validate_area_installations(Area &area, const std::vector<Facility> &facili
     }
     require(active.size() == area.depot_bus.size(),
             "Depot Bus Section disconnected from every Depot Bus Port in " + area.name);
+    for (const auto &[facility, limit] : area.depot_limits)
+    {
+        require(facility == "log_hongs_bus_source" || facility == "log_hongs_bus" ||
+                    facility == "loader_1" || facility == "unloader",
+                "Unknown Depot limit facility in " + area.name + ": " + facility);
+        const auto installed = area.installed_facility_count(facility);
+        require(limit >= 0 && installed <= limit,
+                "Depot limit exceeded in " + area.name + " for " + facility + " (" +
+                    std::to_string(installed) + " / " + std::to_string(limit) + ")");
+    }
     require(!area.output_to_depot_bus || !area.depot_bus.empty(),
             "output_to_depot_bus requires a connected Depot Bus in " + area.name);
     if (area.rebuilding_port)

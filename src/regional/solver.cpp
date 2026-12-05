@@ -227,22 +227,28 @@ void Solver::declare_constraints()
 
 void Solver::declare_production_constraints()
 {
-    for (const auto &[facility, limit] : region_.facility_limits)
+    const auto area_usage = [&](const std::string &facility, size_t a)
     {
-        LinearExpr usage;
-        int64_t installed = 0;
-        for (const auto &area : areas_)
-            if (area.area_facilities.count(facility))
-                installed += area.area_facilities.at(facility);
+        LinearExpr usage(areas_[a].installed_facility_count(facility));
         for (size_t p = 0; p < products_.size(); ++p)
         {
             const auto found = products_[p].factory_facilities.find(facility);
             if (found != products_[p].factory_facilities.end())
-                for (const auto count : factories_in_area_[p])
-                    usage += LinearExpr::Term(count, static_cast<int64_t>(found->second));
+                usage += LinearExpr::Term(factories_in_area_[p][a],
+                                          static_cast<int64_t>(found->second));
         }
-        cp_model_.AddLessOrEqual(usage, limit - installed);
+        return usage;
+    };
+    for (const auto &[facility, limit] : region_.facility_limits)
+    {
+        LinearExpr usage;
+        for (size_t a = 0; a < areas_.size(); ++a)
+            usage += area_usage(facility, a);
+        cp_model_.AddLessOrEqual(usage, limit);
     }
+    for (size_t a = 0; a < areas_.size(); ++a)
+        for (const auto &[facility, limit] : areas_[a].depot_limits)
+            cp_model_.AddLessOrEqual(area_usage(facility, a), limit);
     // Build the fuel map for easier lookup
     std::map<std::string, size_t> fuel_map;
     for (size_t fu = 0; fu < fuels_.size(); ++fu)

@@ -5,6 +5,7 @@
     "pac_height": 80,
     "allow_pipe_over_belt": true,
     "facilities": {"pump_1": 3},
+    "depot_limits": {"log_hongs_bus_source": 2, "log_hongs_bus": 25},
     "depot_bus": [
       {"facility": "log_hongs_bus_source", "x": 12, "y": 68, "rotation": 0},
       {"facility": "log_hongs_bus", "x": 16, "y": 68, "rotation": 90},
@@ -28,6 +29,7 @@
     "pac_height": 50,
     "allow_pipe_over_belt": true,
     "facilities": {"pump_1": 3},
+    "depot_limits": {"log_hongs_bus_source": 2, "log_hongs_bus": 12},
     "depot_bus": [
       {"facility": "log_hongs_bus_source", "x": 4, "y": 42, "rotation": 0},
       {"facility": "log_hongs_bus", "x": 8, "y": 42, "rotation": 90},
@@ -49,6 +51,7 @@
     "pac_height": 50,
     "allow_pipe_over_belt": true,
     "facilities": {"pump_1": 1, "pump_2": 1, "gas_pump_1": 1},
+    "depot_limits": {"log_hongs_bus_source": 2, "log_hongs_bus": 12},
     "depot_bus": [
       {"facility": "log_hongs_bus_source", "x": 4, "y": 42, "rotation": 0},
       {"facility": "log_hongs_bus", "x": 8, "y": 42, "rotation": 90},
@@ -72,6 +75,7 @@
     "pac_height": 50,
     "allow_pipe_over_belt": true,
     "facilities": {"pump_1": 1, "pump_2": 1, "gas_pump_1": 12},
+    "depot_limits": {"log_hongs_bus_source": 2, "log_hongs_bus": 12},
     "depot_bus": [
       {"facility": "log_hongs_bus_source", "x": 4, "y": 42, "rotation": 0},
       {"facility": "log_hongs_bus", "x": 8, "y": 42, "rotation": 90},
@@ -98,6 +102,7 @@
     "pac_height": 65,
     "allow_pipe_over_belt": true,
     "facilities": {"miner_4": 4, "pump_1": 2, "gas_pump_1": 1},
+    "depot_limits": {"log_hongs_bus_source": 3, "log_hongs_bus": 35},
     "depot_bus": [
       {"facility": "log_hongs_bus_source", "x": 8, "y": 55, "rotation": 0},
       {"facility": "log_hongs_bus", "x": 12, "y": 55, "rotation": 90},

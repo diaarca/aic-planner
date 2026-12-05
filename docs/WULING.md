@@ -15,13 +15,15 @@ The pinned snapshot is `1.7.2@12153128-4`. It contains 12 permanent Wuling sale 
 
 The build grids assume Area Expansion II. Depot Bus and conduit outlet coordinates are proposed placements. Install the bus pieces and connect the outlets before building a generated factory. [AIC Steward expansions](https://endfield.wiki.gg/wiki/AIC_Steward) · [Old Dam Sub-PAC release](https://endfield.gryphline.com/en-us/news/0740)
 
-| Area | Grid | Factory water/min | Other supplied materials per minute |
-| --- | --- | --- | --- |
-| Wuling City Core | 80 × 80 | 180 | 60 Inergen |
-| Jingyu Valley, Sky King Flats | 50 × 50 | 180 | 20 Inergen |
-| Marker Stone, Cardiac Remediation Station | 50 × 50 | 60 | 20 Inergen, 60 Precipitation Acid |
-| Yinglung Pass, Xiranflow Cloudseeder Station | 50 × 50 | 60 | 60 Inergen, 150 Xiragen, 60 Precipitation Acid |
-| Old Dam | 65 × 65 | 60 | 20 Xiragen |
+| Area | Grid | Depot Bus port / section caps | Factory water/min | Other supplied materials per minute |
+| --- | --- | --- | --- | --- |
+| Wuling City Core | 80 × 80 | 2 / 25 | 180 | 60 Inergen |
+| Jingyu Valley, Sky King Flats | 50 × 50 | 2 / 12 | 180 | 20 Inergen |
+| Marker Stone, Cardiac Remediation Station | 50 × 50 | 2 / 12 | 60 | 20 Inergen, 60 Precipitation Acid |
+| Yinglung Pass, Xiranflow Cloudseeder Station | 50 × 50 | 2 / 12 | 60 | 60 Inergen, 150 Xiragen, 60 Precipitation Acid |
+| Old Dam | 65 × 65 | 3 / 35 | 60 | 20 Xiragen |
+
+The reference caps assume the listed Depot Bus construction upgrades are purchased. Set the caps to match your AIC Steward screen, since bus upgrades and grid expansion are acquired separately. [AIC Steward upgrade tables](https://endfield.wiki.gg/wiki/AIC_Steward)
 
 - In Wuling City and Jingyu Valley, merge two 60/min water pumps into each `*_water_pair` outlet and connect a third to `*_water_single`. Marker Stone uses one water pump on the river. Marker Stone and Yinglung Pass each have a separate Precipitation Acid pump. Yinglung Pass combines two local Inergen extractors and receives Xiragen through two separate outlets, 100/min from the North Wuling Exclusion Zone and 50/min from Snowy Forest. Each upstream Xiragen feed is allocated once. Old Dam uses a separate vent east of the dam. [Factory builder’s pump and vent setup](https://endfieldhub.org/guides/endgame-blueprints-part-11) · [Both Yinglung Xiragen feeds](https://endfieldhub.org/guides/restore-factory-after-chubby-lung-attacks) · [Old Dam pumps and vent](https://endfieldhub.org/guides/exclusion-zone-rebuilding-south-blueprint)
 - Yinglung's separate North Wuling Inergen outlet budgets 20/min from two sites at 10/min each. This uses the low-purity rate as a conservative reference. [North Wuling vent locations](https://www.youtube.com/watch?v=nf1Yvehfo3s&t=105s) · [Gas extraction rates](https://endfield.wiki.gg/wiki/Item/Natural_Resources)
@@ -53,6 +55,7 @@ Add one object per Core AIC Area you plan to use. The file is a JSON array. Coun
 | Key | What to enter | Where to find it |
 | --- | --- | --- |
 | `depot_bus` | Placement of each Depot Bus Port (`log_hongs_bus_source`) and Section (`log_hongs_bus`). Each entry uses `facility`, `x`, `y`, and `rotation`. | Place or preview a bus in-game. Record the grid coordinates of connected pieces and leave room on exposed sides for loaders and unloaders. Bus pieces occupy ground tiles. Liquid and gas pipes can run overhead. |
+| `depot_limits` | Optional object mapping `log_hongs_bus_source`, `log_hongs_bus`, `loader_1`, or `unloader` to nonnegative whole counts. Omitted entries use the existing placement rules. | Read the area's unlocked counts. The caps apply to fixed installations and any copies the regional solver adds. |
 | `output_to_depot_bus` | Optional boolean. Set to `true` to use a Depot Loader as the final output of each sale factory. The default uses a Protocol Stash. | Leave one more unoccupied attachment position on the connected bus for each factory using a Depot Loader. |
 | `allow_pipe_over_belt` | Optional boolean. Set to `true` to allow perpendicular crossings where a straight elevated pipe can pass over a straight belt. It defaults to `false`. | Confirm the crossing is buildable in the area. Pipe supports and machine ports need clear tiles. |
 | `sources` | One entry per usable extractor installation. Enter `item`, `facility`, `x`, `y`, `rotation`, and `limit` in units/min. | Preview the pump or extractor to confirm the footprint, inlet, source material, and valid rotation. Use `pump_1` for compatible liquids, `pump_2` for Precipitation Acid, and `gas_pump_1` for gas vents. Use exact catalog IDs such as `item_liquid_water`, `item_gas_inert`, and `item_gas_xiranite`. The loader checks rates against extractor specifications. |
@@ -72,6 +75,8 @@ Wuling defaults to `cp-sat-grouped`. Use `--blueprint-algorithm cp-sat` to try t
 An area-bound blueprint reports its absolute origin. Add that origin to each local tile position in the map. Nearby Depot Bus Ports (`DP`) and Sections (`DB`) appear as shared area facilities. A colored route on the Depot Bus background is a liquid or gas pipe above it. This overlap is available independently of `allow_pipe_over_belt`, which controls pipe crossings over belts. The reported factory bounding box covers the factory and its routes. Shared bus pieces can extend the preview beyond that box.
 
 The regional area map draws the entire configured Depot Bus once per area, including areas with no selected factories. Regional placement reserves those ground tiles for the bus and allows anchored pipes to cross overhead.
+
+`--validate` rejects a configured bus that is already over a cap. The regional solve enforces the caps on installed and generated facilities together. It reports each configured cap under **Depot Facility Limits**, including areas where it places no factories. Enter bus pieces in `depot_bus` and use the `facilities` counts for additional infrastructure.
 
 The facility legend gives the flow settings for activation feeds and the mode of array projectors. A regional model can choose only candidates built for the relevant area. Factories that rely on a specific source or bus location reserve their footprint at that location. A blueprint can send surplus solid coproducts to the Depot through dedicated loaders. The regional plan counts those outputs against the same 48-hour storage limit. Rebuilding deliveries have a separate configured demand and do not earn stock bills.
 

@@ -356,7 +356,6 @@ void validate(Dataset &data)
         require(std::floor(area.pac_width) == area.pac_width && area.pac_width <= 1000 &&
                     std::floor(area.pac_height) == area.pac_height && area.pac_height <= 1000,
                 "Area dimensions must be integer tiles");
-        validate_area_installations(area, data.facilities);
         for (const auto &[facility, count] : area.area_facilities)
         {
             number(count, "Infrastructure count", true);
@@ -364,6 +363,7 @@ void validate(Dataset &data)
             require(count == 0 || facilities.count(facility),
                     "Unknown infrastructure facility: " + facility);
         }
+        validate_area_installations(area, data.facilities);
         std::set<int> sides;
         for (const auto &depot : area.static_depots)
         {

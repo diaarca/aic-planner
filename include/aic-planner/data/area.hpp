@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <map>
 #include <optional>
 #include <string>
@@ -75,6 +76,7 @@ struct Area
     std::vector<StaticDepot> static_depots;
     std::vector<AreaSource> sources;
     std::vector<DepotBusPiece> depot_bus;
+    std::map<std::string, int> depot_limits;
     std::map<int, AreaClimate> climates;
     std::map<std::string, ArrayField> array_fields;
     std::optional<DepotBusPiece> rebuilding_port;
@@ -83,6 +85,7 @@ struct Area
     bool allow_pipe_over_belt = false;
 
     static std::vector<Area> read_json(const std::string &filename);
+    int64_t installed_facility_count(const std::string &facility) const;
 };
 
 void validate_area_installations(Area &area, const std::vector<Facility> &facilities);

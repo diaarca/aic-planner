@@ -26,7 +26,7 @@ Production rates and factory counts are integers. Each candidate is limited by $
 - **Solids.** For each region-wide resource $i$, aggregate consumption across candidates must fit its recurring supply limit. The solver uses gross output for intermediate suppliers so it charges resources for production even when it goes to an internal consumer.
 - **Power.** Installed factories and fixed infrastructure draw power. The total must fit base power plus the sum of output from active batteries. Local pylon coverage is already checked during blueprint generation.
 - **Inventory.** Retained production for each item must fit its storage capacity over 48 hours. This includes relevant coproducts. Fuel burned for grid power is deducted before applying the inventory bound.
-- **Facility limits and rebuilding.** A configured regional facility cap includes fixed infrastructure and generated copies. Rebuilding deliveries meet a separate required rate and use eligible delivery ports.
+- **Facility limits and rebuilding.** A configured regional facility cap includes fixed infrastructure and generated copies. Each configured per-area Depot cap applies to fixed and generated facilities of that type within the area. A shared bus piece counts once regardless of how many factories use it. Rebuilding deliveries meet a separate required rate and use eligible delivery ports.
 
 Candidates for the same sale item can differ by area and recipe. Market values, storage, and fuel balances use item totals. Resource costs, local eligibility, footprint, and power are candidate-specific. Consumption coefficients and cycle times use conservative fixed-point scaling at one million. Prices retain up to three decimal places.
 

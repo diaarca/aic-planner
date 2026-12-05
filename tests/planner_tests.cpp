@@ -841,7 +841,7 @@ void regional_model()
     anchor.production_time = 60;
     Product sibling = anchor;
     sibling.name = "anchored_b";
-    const std::vector<Product> anchored{anchor, sibling};
+    std::vector<Product> anchored{anchor, sibling};
     BlueprintLayout corner_a, corner_b;
     corner_a.fixed_area = corner_b.fixed_area = area.name;
     corner_a.bounding_width = corner_b.bounding_width = 8;
@@ -886,6 +886,18 @@ void regional_model()
     corner_a.path_phases.front() = MaterialPhase::Liquid;
     corner_a.entities.push_back(occupy(1, 0));
     check(solve_over_depot() == 1, "Regional packing rejects a facility on a fixed Depot Bus");
+    corner_a.entities.pop_back();
+    areas[0].depot_limits = {{"log_hongs_bus_source", 1}, {"unloader", 2}};
+    areas[0].area_facilities["unloader"] = 1;
+    powers["unloader"] = 0;
+    for (auto &candidate : anchored)
+        candidate.factory_facilities["unloader"] = 1;
+    check(solve_over_depot() == 1, "Installed and planned unloaders share the area cap");
+    areas[0].depot_limits["unloader"] = 3;
+    check(solve_over_depot() == 2, "Two factories may share the same fixed Depot Bus Port");
+    areas[0].depot_limits["log_hongs_bus_source"] = 0;
+    check(!tile_packing.solve() && tile_packing.status() == "INFEASIBLE",
+          "Regional solving rejects already installed Depot Bus pieces above the area cap");
 }
 
 void regional_depot_plant_supply()
@@ -1131,6 +1143,12 @@ void wuling(const std::filesystem::path &root)
     auto &area = data.areas.front();
     check(data.products.size() == 12 && area.depot_bus.size() == 3,
           "Load Wuling offers and connected Depot Bus pieces");
+    check(area.depot_limits.at("log_hongs_bus") == 2 &&
+              area.installed_facility_count("log_hongs_bus") == 2,
+          "Read area Depot limits and count installed bus sections");
+    auto over_limit = area;
+    over_limit.depot_limits["log_hongs_bus"] = 1;
+    rejects([&] { validate_area_installations(over_limit, data.facilities); }, "Depot limit exceeded");
     auto disconnected = area;
     disconnected.depot_bus[1].x = 25;
     rejects([&] { validate_area_installations(disconnected, data.facilities); }, "disconnected");

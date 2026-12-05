@@ -3,6 +3,7 @@
     "area": "synthetic",
     "pac_width": 38,
     "pac_height": 30,
+    "depot_limits": {"log_hongs_bus_source": 1, "log_hongs_bus": 2},
     "depot_bus": [
       {"facility": "log_hongs_bus_source", "x": 0, "y": 26, "rotation": 0},
       {"facility": "log_hongs_bus", "x": 4, "y": 26, "rotation": 90},
