@@ -1,4 +1,5 @@
 #include "aic-planner/blueprint/blueprint_compactor.hpp"
+#include "aic-planner/blueprint/conveyor_router.hpp"
 #include "aic-planner/blueprint/blueprint_solver.hpp"
 #include "aic-planner/app/cli.hpp"
 #include "aic-planner/data/dataset.hpp"
@@ -542,10 +543,8 @@ void standalone_seed_loop(const Dataset &data)
           "No depot frontage or ongoing external material supply");
     check(layout.startup_stock == plan.startup_stock && layout.startup_items == plan.startup_items,
           "Compaction preserves the startup inventory");
-    check(layout.is_conveyor_feasible && !layout.conveyor_cells.empty() &&
-              target.factory_width == layout.bounding_width &&
-              target.factory_height == layout.bounding_height,
-          "Regional planning uses the final routed footprint");
+    check(layout.is_conveyor_feasible && !layout.conveyor_cells.empty(),
+          "The standalone seed blueprint has a physical route");
     check_power_coverage(data, target, layout);
 }
 
@@ -769,9 +768,6 @@ void regional_model()
     product.value = 0.5;
     product.production_time = 2;
     product.mineral_consumption["ore"] = 1.5;
-    product.factory_width = 6;
-    product.factory_height = 6;
-    product.factory_depot = 3;
     std::vector<Product> products{product};
     std::vector<Mineral> resources{{"ore", 4}};
     Area area;
@@ -879,13 +875,11 @@ void regional_depot_plant_supply()
     consumer.name = "product";
     consumer.value = 1;
     consumer.production_time = 60;
-    consumer.factory_width = consumer.factory_height = consumer.factory_depot = 4;
     consumer.depot_plant_rates["crop"] = 50;
     consumer.factory_facilities["consumer"] = 1;
     Product crop;
     crop.name = "crop";
     crop.production_time = 2;
-    crop.factory_width = crop.factory_height = 4;
     crop.internal_supply_only = true;
     crop.factory_facilities["grower"] = 1;
     std::vector<Product> products{consumer, crop};

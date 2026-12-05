@@ -1,22 +1,10 @@
 #pragma once
 #include "aic-planner/blueprint/blueprint_layout.hpp"
+#include "aic-planner/production/production_network.hpp"
 #include <chrono>
 
 namespace aic
 {
-struct StreamLink
-{
-    int src_entity = 0;
-    int src_port_idx = 0;
-    int dst_entity = 0;
-    int dst_port_idx = 0;
-    std::string item;
-    double rate = 0;
-    std::vector<std::pair<int, int>> fixed_path = {};
-    MaterialPhase phase = MaterialPhase::Solid;
-    bool fixed_ports = false;
-};
-
 struct RoutingResult
 {
     bool feasible = false;

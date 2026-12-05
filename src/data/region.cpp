@@ -1,7 +1,5 @@
 #include "aic-planner/data/region.hpp"
 #include "aic-planner/data/json_io.hpp"
-#include <iomanip>
-#include <iostream>
 #include <nlohmann/json.hpp>
 
 namespace aic
@@ -30,21 +28,6 @@ Region Region::read_json(const std::string &filename)
     region.base_power_configured = j.contains("base_power");
     region.storage = j.value("storage", 0.0);
     return region;
-}
-
-std::ostream &operator<<(std::ostream &os, const Region &r)
-{
-    os << "Region: Base Power: " << r.base_power << " | Storage: " << r.storage;
-    return os;
-}
-
-void Region::print_table(const Region &r)
-{
-    std::cout << "\n--- Region Info ---\n";
-    std::cout << std::left << std::setw(20) << "Base Power"
-              << " | " << r.base_power << "\n";
-    std::cout << std::left << std::setw(20) << "Storage"
-              << " | " << r.storage << "\n";
 }
 
 } // namespace aic

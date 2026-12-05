@@ -1,6 +1,5 @@
 #pragma once
 
-#include <iostream>
 #include <map>
 #include <nlohmann/json.hpp>
 #include <optional>
@@ -92,9 +91,6 @@ struct Facility
 
     static std::vector<Facility> read_json(const std::string &filename);
     static std::vector<Facility> from_json(const nlohmann::json &data);
-
-    friend std::ostream &operator<<(std::ostream &os, const Facility &f);
-    static void print_table(const std::map<std::string, double> &facilities);
 };
 
 double facility_power_consumption(const std::map<std::string, double> &counts,

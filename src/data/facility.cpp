@@ -1,7 +1,5 @@
 #include "aic-planner/data/facility.hpp"
 #include "aic-planner/data/json_io.hpp"
-#include <iomanip>
-#include <iostream>
 #include <nlohmann/json.hpp>
 
 namespace aic
@@ -202,26 +200,6 @@ std::vector<Facility> Facility::from_json(const nlohmann::json &j)
         facilities.push_back(f);
     }
     return facilities;
-}
-
-std::ostream &operator<<(std::ostream &os, const Facility &f)
-{
-    os << "Facility: " << std::left << std::setw(20) << f.name << " | Power: " << f.power;
-    return os;
-}
-
-void Facility::print_table(const std::map<std::string, double> &facilities)
-{
-    std::cout << "\n--- Facilities Table ---\n";
-    std::cout << std::left << std::setw(25) << "Facility"
-              << " | " << std::setw(10) << "Power"
-              << "\n";
-    std::cout << std::string(40, '-') << "\n";
-
-    for (const auto &[name, power] : facilities)
-    {
-        std::cout << std::left << std::setw(25) << name << " | " << std::setw(10) << power << "\n";
-    }
 }
 
 double facility_power_consumption(const std::map<std::string, double> &counts,

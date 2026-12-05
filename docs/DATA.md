@@ -23,6 +23,7 @@ python3 tools/import_catalog.py --latest > changes.json
 # Or pin the manifest version ID:
 python3 tools/import_catalog.py --version 1.7.2@12153128-4 > changes.json
 ./build/bin/aic_planner --validate data/valley_iv
+./build/bin/aic_planner --validate data/wuling
 ctest --test-dir build --output-on-failure
 ```
 
@@ -71,13 +72,13 @@ All permanent outposts default to their highest configured level, for the defaul
 
 Products, sale prices, and battery fuels load directly from the catalog. `data/valley_iv/products.json` and `fuels.json` are no longer needed. Use `aic_planner --list-products data/valley_iv` to inspect the full objective input. Source `FactoryItemTable.value` is a logistics value, not a sale price; only outpost `rewardMoneyCount` supplies sale prices.
 
-All facilities and recipes are candidates by default, filtered by facility placement domains and the region's available machine modes. Optional `enabled_facilities` and `enabled_recipes` constrain those candidates with upstream IDs. Automatic selection balances eligible recipe alternatives, including productive recycling loops, using a continuous occupied-capacity/power objective and rounded machine counts. It does not claim a globally optimal integer factory design. An explicit recipe allowlist retains strict ambiguity checking. External leaves must be declared in the regional supply list; missing recipes never create unlimited free inputs. Productive crop/seed cycles and multi-input intermediates are supported. Wuling uses recipe port bindings, local pipe supplies, and configured climate coverage. The complete sellable product list remains intact. [Wuling setup](WULING.md)
+All facilities and recipes are candidates by default, filtered by facility placement domains and the region's available machine modes. Optional `enabled_facilities` and `enabled_recipes` constrain those candidates with upstream IDs. Automatic selection balances eligible recipe alternatives, including productive recycling loops. Some Wuling mechanics charge a fixed feed per installed machine and use a mixed-integer balance. An explicit recipe allowlist retains strict ambiguity checking. External solid supplies come from the regional supply list or a generated Depot supplier. Gas and liquids can come from configured local sites. The market list retains products whose recipes or inputs are currently unavailable. [Blueprint model](../NEW_BLUEPRINT_MODEL.md) · [Wuling setup](WULING.md)
 
 The protocol stash and depot unloader are explicit catalog infrastructure facilities. Their geometry and power come from the selected records; the unloader output is oriented toward the factory.
 
 Catalog paths are relative to the dataset directory. Resource entries may use upstream item IDs or compatibility names. Supply limits are items per minute; recipe times and fuel durations are seconds. `storage` is per-item capacity with the existing 48-hour horizon. Prices support three decimal places. Power uses integer game units; fuel durations are positive integer seconds with bounded common-denominator scaling. Fractional resource and production-time coefficients are conservatively rounded at a scale of one million.
 
-Depot segments use inclusive endpoints on x=0, x=width, y=0, or y=height. Only one continuous segment per area edge is currently supported. Width and height are integer tiles. Regional factory packing requires usable depot frontage. Standalone plant and seed modules can be generated without depot connections.
+Depot segments use inclusive endpoints on x=0, x=width, y=0, or y=height. Only one continuous segment per area edge is currently supported. Width and height are integer tiles. Movable factories that use static unloaders need a compatible Depot segment. Valley IV crop and seed loops can be placed without Depot frontage. Wuling uses fixed Depot Bus attachments for local unloading and loading.
 
 Static infrastructure is an `areas.json` `facilities` map from enabled facility IDs or planner names to integer counts. Its power is taken from the selected facility definitions.
 
@@ -89,7 +90,7 @@ The importer records unlock and market data but does not infer the player's curr
 
 `tests/fixtures/akedata_sample.json` contains only a small set of source mechanics and localization names from snapshot `1.6.4@11529267-11`, used for offline importer regression checks. It is independent of future provider changes.
 
-The runtime accepts JSON datasets. Regional supplies live in `region.json`; separate `minerals.json` and CSV files are not read. Valley IV's market and all 14 sale-product blueprints have regression coverage. Wuling tests use a synthetic area and cover physical pipe routes, climate placement, and the placeable Depot Bus. The shipped Wuling market dataset requires player-specific area and supply inputs. Plant production uses the fixed 15×9 module initialized with one flower per picker, with internal recycling and direct plant output. Seed-only targets retain the smaller picker/planter pair. Both avoid recurring depot supplies for seeds.
+The runtime reads regional supplies from `region.json`. Valley IV regression coverage includes all 14 sale blueprints. Wuling tests cover physical pipe routes, climate placement, Depot Bus attachments, and required supplier plans. The shipped Wuling dataset is a reference scenario that can be adjusted to the player's build. See the [Wuling setup guide](WULING.md).
 
 To explicitly regenerate a self-contained fixture from a catalog-backed region:
 

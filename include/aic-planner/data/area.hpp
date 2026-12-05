@@ -1,6 +1,5 @@
 #pragma once
 
-#include <iostream>
 #include <map>
 #include <optional>
 #include <string>
@@ -84,9 +83,6 @@ struct Area
     bool allow_pipe_over_belt = false;
 
     static std::vector<Area> read_json(const std::string &filename);
-
-    friend std::ostream &operator<<(std::ostream &os, const Area &a);
-    static void print_table(const std::vector<Area> &areas);
 };
 
 void validate_area_installations(Area &area, const std::vector<Facility> &facilities);

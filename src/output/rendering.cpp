@@ -682,9 +682,10 @@ void Solver::display_solution()
                 {
                     std::cout << "  - " << products_[p].name << ": " << num_f
                               << " factories" << std::endl;
-                    used_space +=
-                        num_f * (products_[p].factory_width * products_[p].factory_height);
-                    used_depot += num_f * products_[p].factory_depot;
+                    const auto &layout = product_layouts_.at(products_[p].layout_key());
+                    const double footprint = double(layout.bounding_width) * layout.bounding_height;
+                    used_space += num_f * footprint;
+                    used_depot += num_f * layout.depot_length;
                 }
             }
             std::cout << "  Space used: " << used_space << " / "

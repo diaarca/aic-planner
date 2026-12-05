@@ -1,5 +1,6 @@
 #pragma once
 
+#include "aic-planner/blueprint/blueprint_layout.hpp"
 #include "aic-planner/production/production_network.hpp"
 
 namespace aic

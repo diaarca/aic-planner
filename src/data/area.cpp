@@ -4,8 +4,6 @@
 #include "aic-planner/data/json_io.hpp"
 #include <algorithm>
 #include <cmath>
-#include <iomanip>
-#include <iostream>
 #include <nlohmann/json.hpp>
 #include <set>
 
@@ -250,34 +248,6 @@ std::vector<std::tuple<int, int, int>> depot_attachments(const Area &area, int w
         }
     }
     return attachments;
-}
-
-std::ostream &operator<<(std::ostream &os, const Area &a)
-{
-    os << "Area: " << std::left << std::setw(20) << a.name << " | Size: " << a.pac_width << "x"
-       << a.pac_height;
-    return os;
-}
-
-void Area::print_table(const std::vector<Area> &areas)
-{
-    std::cout << "\n--- Areas Table ---\n";
-    std::cout << std::left << std::setw(20) << "Area"
-              << " | " << std::setw(10) << "Width"
-              << " | " << std::setw(10) << "Height"
-              << " | " << std::setw(8) << "Zip"
-              << " | " << std::setw(8) << "Def"
-              << " | " << std::setw(8) << "Mine"
-              << "\n";
-    std::cout << std::string(85, '-') << "\n";
-
-    for (const auto &a : areas)
-    {
-        std::cout << std::left << std::setw(20) << a.name << " | " << std::setw(10) << a.pac_width
-                  << " | " << std::setw(10) << a.pac_height << " | " << std::setw(8)
-                  << a.area_facilities.at("zipline") << " | " << a.area_facilities.at("defense")
-                  << " | " << a.area_facilities.at("mining_rig") << "\n";
-    }
 }
 
 } // namespace aic

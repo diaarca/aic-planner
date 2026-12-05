@@ -98,17 +98,17 @@ Use `--blueprints-only` to print the factory blueprints and skip regional optimi
 
 `--validate` checks inputs and material balances without running placement. Invalid datasets and unsupported explicitly selected recipe chains fail validation. With automatic recipes, unsupported targets are reported and counted. Ordinary planning skips unsupported targets and fails if no blueprint can be generated or the regional solve fails. Use `--blueprints-only` to require successful placement and routing for every requested target.
 
-Valley IV defaults to row expansion. Wuling defaults to grouped CP-SAT and preserves each area's fixed logistics. Both regions default to standalone crop loops that supply factories through the regional Depot.
+Valley IV defaults to row expansion. Wuling defaults to grouped CP-SAT and requires a CP-SAT mode for its area-local logistics. Both regions default to standalone crop loops that supply factories through the regional Depot.
 
 - `--blueprint-algorithm row-expansion` packs dependency levels with minimal spacing and adds vertical room for belts and pylons before widening. It can retry unused ports and use routing conflicts to choose which gaps to expand.
 - `--blueprint-algorithm cp-sat` starts with the general CP-SAT placement search. `--blueprint-algorithm cp-sat-grouped` first searches with facilities grouped by dependency level to reduce the search space. It falls back to the general search when needed.
 - `--depot-plants` selects standalone crop supply explicitly. `--embedded-plants` puts plant loops inside the factories that consume them.
 
-After routing, the planner closes gaps by removing rows or columns that only carry straight belt crossings. `--compact-seconds` gives the planner extra time to improve the first feasible layout. CP-SAT prioritizes footprint area and then belt length. Row expansion prioritizes width along the depot edge, then area and belt length. The regional solver uses the selected dimensions.
+For eligible movable layouts, the planner closes gaps by shortening straight belts across empty grid lines. `--compact-seconds` gives those searches extra time to improve a feasible layout. CP-SAT prioritizes footprint area and then belt length. Row expansion prioritizes width along the depot edge, then area and belt length. The regional solver uses the selected dimensions.
 
 During a run, products with matching facility geometry and transport connections can share a routed layout. Each product keeps its own recipes, item labels, throughput, and startup stock. Wuling can also reuse that geometry across areas when it fits their conduit outlets and Depot Bus. The regional optimizer compares the primary recipe plan and any routed resource alternatives.
 
-Use `--blueprint-size WIDTHxHEIGHT` to set a maximum search box from the start of placement. Conveyors and pylons must also fit inside it. The limit applies to every requested blueprint, and a smaller box can make routing harder.
+Use `--blueprint-size WIDTHxHEIGHT` to set the maximum finished footprint, including routes and pylons. It also bounds the initial search box for movable layouts. Anchored layouts search in area coordinates and check the limit against the finished footprint.
 
 ```sh
 ./build/bin/aic_planner --product hc_valley_battery --blueprints-only \
@@ -123,7 +123,7 @@ Use `--blueprint-size WIDTHxHEIGHT` to set a maximum search box from the start o
 
 Copy the contents of `exports/sandleaf.json`. Open a new plan, paste onto the factory grid, and click to place the blueprint. For factories with unloaders, place them against a depot bus in the editor. [EnKAD factory editor](https://enkad.enka.network/)
 
-Use `--product NAME --blueprints-only` to export one sale product and any standalone crop blueprints it requires. Omit the target to export all generated blueprints. The exporter includes recipes, configured unloader items, pylons, and directed belts. It uses the Valley IV catalog and searches for ground-only routes because EnKAD uses one belt layer. Some factories can exhaust that search. The command reports incomplete exports and returns a failure status while retaining successful files.
+Use `--product NAME --blueprints-only` to export one sale product and any standalone crop blueprints it requires. Omit the target to export all generated blueprints. The exporter includes recipes, configured unloader items, pylons, and directed belts. It supports solid, movable layouts with known EnKAD IDs and searches for ground-only belt routes. Some factories can exhaust that search. The command reports incomplete exports and returns a failure status while retaining successful files.
 
 ## Update facilities and recipes
 
@@ -155,7 +155,7 @@ Inspect every imported regional sale price without running placement:
 - `data/wuling` includes the expanded Wuling City Core and four Sub-PAC reference layouts, with regional supply budgets. See the [Wuling setup guide](docs/WULING.md) for the source data and how to adapt it to your save.
 - `region.json` stores external supplies, base power, inventory capacity, catalog location, and market region ID. `areas.json` stores building areas and depot segments. Catalog-backed markets derive targets, prices, and fuel data automatically. Self-contained test fixtures retain `products.json`, `fuels.json`, and `facilities.json`.
 
-The default Valley IV configuration generates all 14 sale blueprints and three standalone crop blueprints. Per-machine flow allocation checks transport capacity and physical ports. Wuling adds area-local extraction, liquid and gas pipelines, co-product treatment, and recipes that require a supplied gaseous environment.
+The default Valley IV configuration is tested against all 14 sale targets and their required standalone crop loops. Per-machine flow allocation checks transport capacity and physical ports. Wuling adds area-local extraction, liquid and gas pipelines, co-product treatment, and recipes that require a supplied gaseous environment.
 
 Valley IV blueprints include Electric Pylons to cover facilities marked as requiring power. The planner models a facility as covered when at least one footprint tile lies inside a pylon's 12×12 supply area. Pylons auto-connect in the Core AIC Area. Connect them to the grid where manual power transmission is required.
 
@@ -185,7 +185,7 @@ With depot plant supply, the regional solver places enough standalone loops to c
 
 One HC Valley Battery factory needs 50 Sandleaf/min to produce six batteries per minute, so it requires two 30/min Sandleaf loops. `--blueprints-only` generates both blueprint types and reports the consumer's input rate. `--export-enkad` includes the crop-loop files and configures the plants on the consuming unloaders.
 
-Material-balance optimization, facility rounding, placement, and routing generate candidate factory designs. A regional `OPTIMAL` result is scoped to those candidates. Regional optimization defaults to 30 seconds and reports `FEASIBLE` when it finds a solution without proving optimality; increase it with `--solve-seconds 120`. See [the model overview](MODEL.md) and [the explanation of the original blueprint failures](docs/BLUEPRINT_FAILURES.md).
+Material-balance optimization, facility rounding, placement, and routing generate candidate factory designs. A regional `OPTIMAL` result is scoped to those candidates. Regional optimization defaults to 30 seconds and reports `FEASIBLE` when it finds a solution without proving optimality. Increase the budget with `--solve-seconds 120`. See the [model and architecture overview](MODEL.md) for the solver stages and how to diagnose failures.
 
 ## Contributing and license
 

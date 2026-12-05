@@ -1,7 +1,6 @@
 #pragma once
 
 #include "aic-planner/data/mineral.hpp"
-#include <iostream>
 #include <map>
 #include <string>
 #include <vector>
@@ -28,9 +27,6 @@ struct Region
     double storage = 0;
 
     static Region read_json(const std::string &filename);
-
-    friend std::ostream &operator<<(std::ostream &os, const Region &r);
-    static void print_table(const Region &r);
 };
 
 } // namespace aic
