@@ -5,6 +5,7 @@
 #include "aic-planner/blueprint/power_coverage.hpp"
 #include "aic-planner/logging.hpp"
 #include "aic-planner/production/production_network.hpp"
+#include "aic-planner/profiling.hpp"
 #include "ortools/sat/cp_model.h"
 #include <algorithm>
 #include <chrono>
@@ -131,11 +132,22 @@ bool BlueprintSolver::solve_cp_sat(const PlacementProblem &problem, const Factor
     const bool routing_first = problem.anchored && problem.plan.compact_pipe_distribution &&
                                problem.plan.coproduct_rates.empty() && network.streams.size() >= 40 &&
                                options_.placement_seconds > 0;
-    if (routing_first && solve_cp_sat_placement(problem, network, {}, layout, true))
+    if (problem.anchored && options_.placement_seconds > 0 && network.streams.size() <= 12)
+    {
+        if (solve_cp_sat_placement(problem, network, {}, layout, PlacementPass::CompactProbe))
+            return true;
+        // Infeasibility of the relaxed model also rules out the more constrained passes.
+        if (status_ == BlueprintStatus::Infeasible)
+            return false;
+    }
+    if (routing_first &&
+        solve_cp_sat_placement(problem, network, {}, layout, PlacementPass::Feasibility))
         return true;
     if (options_.algorithm == BlueprintAlgorithm::CpSatGrouped)
     {
-        if (const auto stages = dependency_rows(network, problem.anchored);
+        if (const auto stages = measure_stage(
+                options_.profile, ProfileStage::BlueprintPlacementModel,
+                [&] { return dependency_rows(network, problem.anchored); });
             !stages.empty() && options_.placement_seconds > 0)
         {
             log(LogLevel::Debug, problem.name, ": trying dependency rows");
@@ -149,12 +161,15 @@ bool BlueprintSolver::solve_cp_sat(const PlacementProblem &problem, const Factor
         }
         if (problem.anchored && options_.placement_seconds > 0)
         {
-            const auto columns = dependency_columns(network);
+            const auto columns =
+                measure_stage(options_.profile, ProfileStage::BlueprintPlacementModel,
+                              [&] { return dependency_columns(network); });
             if (!columns.empty())
             {
                 log(LogLevel::Debug, problem.name, ": trying mixed-material dependency columns");
                 auto candidate = layout;
-                if (solve_cp_sat_placement(problem, network, columns, candidate, false, true))
+                if (solve_cp_sat_placement(problem, network, columns, candidate,
+                                           PlacementPass::Standard, true))
                 {
                     layout = std::move(candidate);
                     return true;
@@ -168,16 +183,17 @@ bool BlueprintSolver::solve_cp_sat(const PlacementProblem &problem, const Factor
     {
         log(LogLevel::Debug, problem.plan.area->name, "/", problem.name,
             ": retrying placement for routing feasibility");
-        return solve_cp_sat_placement(problem, network, {}, layout, true);
+        return solve_cp_sat_placement(problem, network, {}, layout, PlacementPass::Feasibility);
     }
     return false;
 }
 
 bool BlueprintSolver::solve_cp_sat_placement(
     const PlacementProblem &problem, FactoryNetwork network,
-    const std::map<int, std::vector<int>> &stages, BlueprintLayout &layout, bool feasibility_only,
+    const std::map<int, std::vector<int>> &stages, BlueprintLayout &layout, PlacementPass pass,
     bool columns)
 {
+    StageTimer model_timer(options_.profile, ProfileStage::BlueprintPlacementModel);
     const auto depot_input = [&](const std::string &item)
     { return problem.plan.external_rates.count(item) != 0; };
     const auto &blueprint_name = problem.name;
@@ -188,9 +204,18 @@ bool BlueprintSolver::solve_cp_sat_placement(
     const bool complex_network = problem.complex_network,
                standalone_plant = problem.standalone_plant;
     const bool staged = !stages.empty();
+    const bool compact_probe = pass == PlacementPass::CompactProbe;
+    const bool feasibility_only = pass != PlacementPass::Standard;
+    const auto placement_stage =
+        compact_probe ? ProfileStage::BlueprintPlacementCpSatCompactProbe
+                      : staged ? ProfileStage::BlueprintPlacementCpSatGrouped
+                               : ProfileStage::BlueprintPlacementCpSat;
     const auto &entities = network.entities;
     auto &streams = network.streams;
-    const bool minimize_wiring = feasibility_only && streams.size() >= 25;
+    const bool minimize_wiring = pass == PlacementPass::Feasibility && streams.size() >= 25;
+    const bool compact_fallback =
+        problem.anchored && pass == PlacementPass::Feasibility && !minimize_wiring;
+    const auto failure_level = staged || compact_probe ? LogLevel::Debug : LogLevel::Warning;
     const int root_entity_id = network.root_entity_id, stash_entity_id = network.stash_entity_id;
     const int total_unloaders = network.total_unloaders, unloader_width = network.unloader_width;
     const bool local_bus = plan.area && !plan.area->depot_bus.empty();
@@ -896,7 +921,7 @@ bool BlueprintSolver::solve_cp_sat_placement(
     // Objective: prioritize compact bounding box and wirelength
     if (minimize_wiring)
         model.Minimize(stream_dist + metered_dist * 8 - direct_connections * 18);
-    else if (!feasibility_only)
+    else if (!feasibility_only || problem.anchored)
     {
         LinearExpr footprint = (bbox_w + bbox_h) * (columns ? 10 : 100);
         if (problem.anchored)
@@ -1107,7 +1132,7 @@ bool BlueprintSolver::solve_cp_sat_placement(
                    : (complex_network ? std::max(options_.placement_seconds, 6.0)
                                       : options_.placement_seconds));
     params.set_max_time_in_seconds(placement_limit);
-    params.set_stop_after_first_solution((feasibility_only && !minimize_wiring) ||
+    params.set_stop_after_first_solution((pass == PlacementPass::Feasibility && !minimize_wiring) ||
                                          (complex_network && !staged && !problem.anchored));
     if (feasibility_only)
     {
@@ -1121,8 +1146,9 @@ bool BlueprintSolver::solve_cp_sat_placement(
 
     log(LogLevel::Debug, placement_name, ": placement model with ", N, " entities and ",
         streams.size(), " streams");
+    model_timer.stop();
 
-    const int max_conveyor_attempts = options_.max_attempts;
+    const int max_conveyor_attempts = compact_probe ? 1 : options_.max_attempts;
     int attempted_placements = 0;
     bool power_coverage_failed = false;
     using Clock = std::chrono::steady_clock;
@@ -1136,7 +1162,7 @@ bool BlueprintSolver::solve_cp_sat_placement(
                        : Clock::time_point::max();
     };
     if (staged || problem.anchored)
-        set_deadline(placement_limit);
+        set_deadline(compact_probe ? std::min(0.5, options_.placement_seconds) : placement_limit);
     std::optional<BlueprintLayout> best_layout;
     std::optional<CpModelProto> pending_repair;
     std::pair<int, int> initial_dimensions;
@@ -1152,9 +1178,18 @@ bool BlueprintSolver::solve_cp_sat_placement(
     {
         params.set_random_seed(42 + attempt * 17 + (plan.compact_pipe_distribution ? 101 : 0));
         const bool repairing = pending_repair.has_value();
-        auto placement_model = repairing ? std::move(*pending_repair) : model.Build();
+        auto placement_model =
+            measure_stage(options_.profile, ProfileStage::BlueprintPlacementModel,
+                          [&] { return repairing ? std::move(*pending_repair) : model.Build(); });
         pending_repair.reset();
         auto attempt_params = params;
+        if (compact_fallback && !repairing)
+        {
+            if (attempt == 1)
+                attempt_params.set_stop_after_first_solution(false);
+            else
+                placement_model.clear_objective();
+        }
         if (staged || problem.anchored || best_layout)
         {
             const double remaining = std::chrono::duration<double>(deadline - Clock::now()).count();
@@ -1162,10 +1197,13 @@ bool BlueprintSolver::solve_cp_sat_placement(
                 break;
             // Leave time in the initial staged budget for routing and another placement.
             double candidate_time = placement_limit / 2;
-            if (minimize_wiring)
+            if (compact_probe)
+                candidate_time = remaining * 0.75;
+            else if (minimize_wiring)
                 candidate_time = std::min(candidate_time, remaining * 0.75);
             else if (feasibility_only)
-                candidate_time = remaining;
+                candidate_time =
+                    compact_fallback && attempt == 1 ? std::min(1.0, remaining / 4) : remaining;
             else if (problem.anchored)
                 candidate_time = placement_limit / (attempt == 1 ? 3 : 6);
             if (repairing)
@@ -1177,7 +1215,8 @@ bool BlueprintSolver::solve_cp_sat_placement(
             attempt_params.set_stop_after_first_solution(false);
         Model cp_model;
         cp_model.Add(NewSatParameters(attempt_params));
-        CpSolverResponse response = SolveCpModel(placement_model, &cp_model);
+        const auto response = measure_stage(options_.profile, placement_stage,
+                                            [&] { return SolveCpModel(placement_model, &cp_model); });
 
         if (response.status() != CpSolverStatus::OPTIMAL &&
             response.status() != CpSolverStatus::FEASIBLE)
@@ -1193,13 +1232,14 @@ bool BlueprintSolver::solve_cp_sat_placement(
                 continue;
             status_ = response.status() == CpSolverStatus::INFEASIBLE ? BlueprintStatus::Infeasible
                                                                       : BlueprintStatus::Timeout;
-            log(staged ? LogLevel::Debug : LogLevel::Warning, placement_name, ": ",
+            log(failure_level, placement_name, ": ",
                 status_ == BlueprintStatus::Timeout ? "placement search timed out"
                                                     : "placement model infeasible");
             return false;
         }
 
         ++attempted_placements;
+        StageTimer layout_timer(options_.profile, ProfileStage::BlueprintLayout);
         layout.entities.clear();
         std::map<std::string, int> type_instance_count;
         for (int i = 0; i < N; ++i)
@@ -1222,17 +1262,22 @@ bool BlueprintSolver::solve_cp_sat_placement(
         layout.blocked_tiles = rebuilding_tiles;
         if (local_bus)
             layout.depot_bus = plan.area->depot_bus;
+        layout_timer.stop();
         auto candidate_streams = streams;
         const bool mixed_crossings = plan.area && plan.area->allow_pipe_over_belt;
-        auto routing = route_conveyors(layout, candidate_streams, grid_w, grid_h, deadline,
-                                       options_.allow_overpasses, mixed_crossings);
+        const auto route = [&](std::vector<StreamLink> &routed_streams,
+                               const std::vector<int> &priority_streams)
+        {
+            const StageTimer timer(options_.profile, ProfileStage::BlueprintRouting);
+            return route_conveyors(layout, routed_streams, grid_w, grid_h, deadline,
+                                   options_.allow_overpasses, mixed_crossings, priority_streams);
+        };
+        auto routing = route(candidate_streams, {});
         if (mixed_crossings && !routing.feasible && !routing.conflicted_stream_indices.empty() &&
             routing.conflicted_stream_indices.size() <= std::max<size_t>(3, streams.size() / 5))
         {
             auto reordered_streams = streams;
-            auto retry = route_conveyors(layout, reordered_streams, grid_w, grid_h, deadline,
-                                         options_.allow_overpasses, mixed_crossings,
-                                         routing.conflicted_stream_indices);
+            auto retry = route(reordered_streams, routing.conflicted_stream_indices);
             if (retry.feasible ||
                 (!retry.conflicted_stream_indices.empty() &&
                  retry.conflicted_stream_indices.size() < routing.conflicted_stream_indices.size()))
@@ -1252,8 +1297,11 @@ bool BlueprintSolver::solve_cp_sat_placement(
             reserved_cells.insert(reserved_cells.end(), rebuilding_tiles.begin(), rebuilding_tiles.end());
             reserved_cells.insert(reserved_cells.end(), depot_tiles.begin(), depot_tiles.end());
             if (electric_pylon_)
+            {
+                const StageTimer timer(options_.profile, ProfileStage::BlueprintPowerCoverage);
                 complete = place_electric_pylons(layout, network, *electric_pylon_, grid_w, grid_h,
                                                  reserved_cells, deadline);
+            }
         }
         if (!complete && Clock::now() >= deadline)
             break;
@@ -1265,6 +1313,7 @@ bool BlueprintSolver::solve_cp_sat_placement(
                     attempt);
             }
 
+            StageTimer normalization_timer(options_.profile, ProfileStage::BlueprintLayout);
             layout.product_name = blueprint_name;
             layout.depot_length = total_unloaders * unloader_width + loader_count * loader_width;
             layout.needed_climates.clear();
@@ -1292,6 +1341,7 @@ bool BlueprintSolver::solve_cp_sat_placement(
                 layout.fixed_area = plan.area->name;
                 layout.area_origin = normalization_offset;
             }
+            normalization_timer.stop();
 
             if (!best_layout)
             {
@@ -1310,13 +1360,14 @@ bool BlueprintSolver::solve_cp_sat_placement(
                     best_layout ? Clock::time_point::min()
                                 : std::min(deadline, Clock::now() + std::chrono::seconds(1));
                 compact_routed_blueprint(layout, candidate_streams, std::move(reserved_cells),
-                                         repair_deadline);
+                                         repair_deadline, options_.profile);
             }
             if (!best_layout)
             {
                 best_layout = layout;
                 if (options_.compact_seconds == 0 || standalone_plant || problem.anchored)
                     break;
+                const StageTimer timer(options_.profile, ProfileStage::BlueprintPlacementModel);
                 params.set_stop_after_first_solution(true);
                 model.ClearHints();
                 model.AddLessOrEqual(bbox_w, initial_dimensions.first);
@@ -1339,6 +1390,7 @@ bool BlueprintSolver::solve_cp_sat_placement(
                      footprint_score(layout) < footprint_score(*best_layout))
             {
                 best_layout = layout;
+                const StageTimer timer(options_.profile, ProfileStage::BlueprintPlacementModel);
                 model.AddLessOrEqual(placement_area, std::get<0>(footprint_score(*best_layout)));
             }
         }
@@ -1364,6 +1416,9 @@ bool BlueprintSolver::solve_cp_sat_placement(
                 model.AddGreaterOrEqual(*extra_row_gap, attempted_placements / 2);
         }
 
+        if (compact_probe)
+            break;
+        const StageTimer refinement_timer(options_.profile, ProfileStage::BlueprintPlacementModel);
         std::vector<BoolVar> entity_matches(N);
         std::vector<BoolVar> not_matches;
         if (minimize_wiring)
@@ -1539,12 +1594,11 @@ bool BlueprintSolver::solve_cp_sat_placement(
     if (attempted_placements == 0)
     {
         status_ = BlueprintStatus::Timeout;
-        log(staged ? LogLevel::Debug : LogLevel::Warning, placement_name,
-            ": placement search timed out");
+        log(failure_level, placement_name, ": placement search timed out");
         return false;
     }
     status_ = BlueprintStatus::RoutingExhausted;
-    log(staged ? LogLevel::Debug : LogLevel::Warning, placement_name,
+    log(failure_level, placement_name,
         power_coverage_failed ? ": routing and power coverage search exhausted after "
                               : ": routing search exhausted after ",
         attempted_placements, " placements");

@@ -28,7 +28,7 @@ The project targets C++17, CMake, and OR-Tools. Use `snake_case` for functions, 
 
 ## Architecture
 
-Sources under `src/` and headers under `include/aic-planner/` are arranged by responsibility. The [model and architecture overview](MODEL.md) maps each stage to its inputs, outputs, and source files. `tools/` contains the catalog importer and fixture extractor. C++ diagnostics use the shared logging header and stderr.
+Sources under `src/` and headers under `include/aic-planner/` are arranged by responsibility. The [planner architecture](docs/PLANNER.md) maps each stage to its inputs, outputs, and source files. `tools/` contains the catalog importer and fixture extractor. C++ diagnostics use the shared logging header and stderr.
 
 Add behavior-focused regressions for new mechanics. Keep source conversion tests offline with small fixtures; do not make the test suite depend on live provider availability. For geometry, verify bounds, non-overlap, port directions, and conveyor clearance rather than an exact solver-generated arrangement. Fixed templates should match their specified geometry. CLI regressions cover invalid combinations and numeric options.
 

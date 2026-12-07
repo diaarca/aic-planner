@@ -1,5 +1,6 @@
 #include "aic-planner/regional/solver.hpp"
 #include "aic-planner/logging.hpp"
+#include "aic-planner/profiling.hpp"
 #include <algorithm>
 #include <cmath>
 #include <iomanip>
@@ -28,8 +29,9 @@ void Solver::set_blueprint_layouts(const std::map<std::string, BlueprintLayout> 
     product_layouts_ = layouts;
 }
 
-bool Solver::solve()
+bool Solver::solve(PlannerProfile *profile)
 {
+    StageTimer timer(profile, ProfileStage::Regional);
     if (product_layouts_.size() != products_.size())
         throw std::invalid_argument("Every product requires a routed blueprint");
     // Compute scaling factor for fuel duration to keep all coefficients integer
@@ -51,14 +53,22 @@ bool Solver::solve()
     instantiate_variables();
     declare_constraints();
 
-    if (solve_model())
+    const bool solved = solve_model();
+    timer.stop();
+    if (solved)
     {
         display_solution();
         return true;
     }
     else
     {
-        log(LogLevel::Error, "Regional solver status: ", status(), "; ", response_.solution_info());
+        if (response_.status() == CpSolverStatus::UNKNOWN)
+            log(LogLevel::Error, "Regional solver status: UNKNOWN. No feasible plan found before ",
+                "search stopped (", response_.wall_time(), " s, --solve-seconds ",
+                time_limit_seconds_, "). Feasibility is unresolved.");
+        else
+            log(LogLevel::Error, "Regional solver status: ", status(),
+                response_.solution_info().empty() ? "" : ". ", response_.solution_info());
         return false;
     }
 }
@@ -131,6 +141,14 @@ void Solver::instantiate_variables()
     instantiate_area_slots();
 }
 
+bool Solver::eligible_in_area(const Product &product, size_t area) const
+{
+    const auto &name = areas_[area].name;
+    const auto &layout = product_layouts_.at(product.layout_key());
+    return (product.candidate_area.empty() || product.candidate_area == name) &&
+           (layout.fixed_area.empty() || layout.fixed_area == name);
+}
+
 void Solver::instantiate_area_slots()
 {
     area_slots_.clear();
@@ -166,7 +184,12 @@ void Solver::instantiate_area_slots()
         {
             int W_a = areas_[a].pac_width;
             int H_a = areas_[a].pac_height;
-            if (W_a <= 0 || H_a <= 0)
+            if (W_a <= 0 || H_a <= 0 ||
+                std::none_of(products_.begin(), products_.end(), [&](const Product &product)
+                             {
+                                 return eligible_in_area(product, a) &&
+                                        product_layouts_.at(product.layout_key()).fixed_area.empty();
+                             }))
                 continue;
 
             const int area = W_a * H_a;
@@ -273,27 +296,39 @@ void Solver::declare_production_constraints()
     for (const auto &[item, rate] : region_.rebuilding_orders)
         cp_model_.AddEquality(rebuilding_by_item[item], static_cast<int64_t>(rate));
 
-    constexpr int64_t rate_scale = 1'000'000;
+    constexpr int64_t rate_scale = production_rate_scale;
     std::map<std::string, LinearExpr> depot_demand, depot_output;
     for (size_t p = 0; p < products_.size(); ++p)
         for (const auto &[item, rate] : products_[p].depot_intermediate_rates)
             depot_demand[item] += LinearExpr::Sum(factories_in_area_[p]) *
-                                  static_cast<int64_t>(std::ceil(rate * rate_scale - 1e-7));
+                                  std::llround(rate * rate_scale);
 
-    gross_output_.assign(qty_produced_.begin(), qty_produced_.end());
+    const auto supplies_depot = [&](size_t p)
+    { return !products_[p].rebuilding && depot_demand.count(products_[p].name) != 0; };
+    const auto rate_for = [&](size_t p, double per_unit)
+    {
+        if (!supplies_depot(p))
+            return LinearExpr(qty_produced_[p]) *
+                   static_cast<int64_t>(std::ceil(per_unit * rate_scale - 1e-7));
+        const double capacity = product_layouts_.at(products_[p].layout_key()).output_per_minute;
+        return LinearExpr::Sum(factories_in_area_[p]) *
+               static_cast<int64_t>(std::ceil(capacity * per_unit * rate_scale - 1e-7));
+    };
+    scaled_gross_output_.clear();
     for (size_t p = 0; p < products_.size(); ++p)
     {
         const auto &product = products_[p];
-        if (product.rebuilding || !depot_demand.count(product.name))
+        if (!supplies_depot(p))
+        {
+            scaled_gross_output_.push_back(LinearExpr(qty_produced_[p]) * rate_scale);
             continue;
+        }
         const double output_rate = product_layouts_.at(product.layout_key()).output_per_minute;
-        const int64_t capacity = std::llround(output_rate);
-        if (capacity <= 0 || std::abs(output_rate - capacity) > 1e-8)
-            throw std::invalid_argument("Depot intermediate needs a whole-unit output rate: " +
-                                        product.name);
-        gross_output_[p] = LinearExpr::Sum(factories_in_area_[p]) * capacity;
-        cp_model_.AddLessOrEqual(qty_produced_[p], gross_output_[p]);
-        depot_output[product.name] += gross_output_[p];
+        const auto capacity = std::llround(output_rate * rate_scale);
+        if (capacity <= 0)
+            throw std::invalid_argument("Invalid Depot intermediate capacity: " + product.name);
+        scaled_gross_output_.push_back(LinearExpr::Sum(factories_in_area_[p]) * capacity);
+        depot_output[product.name] += scaled_gross_output_.back();
     }
 
     // Objective: Maximize total net value (sold products)
@@ -356,11 +391,10 @@ void Solver::declare_production_constraints()
     std::map<std::string, LinearExpr> coproducts;
     for (size_t p = 0; p < products_.size(); ++p)
         for (const auto &[item, rate] : products_[p].coproduct_per_unit)
-            coproducts[item] += gross_output_[p] *
-                                static_cast<int64_t>(std::ceil(rate * rate_scale - 1e-7));
+            coproducts[item] += rate_for(p, rate);
     for (const auto &[item, demand] : depot_demand)
     {
-        const auto remaining = depot_output[item] * rate_scale + coproducts[item] - demand;
+        const auto remaining = depot_output[item] + coproducts[item] - demand;
         cp_model_.AddGreaterOrEqual(remaining, production_by_item[item] * rate_scale);
         const auto storage_rate = static_cast<int64_t>(
             region_.storage / (inventory_horizon_hours * 60.0) * rate_scale);
@@ -384,6 +418,23 @@ void Solver::declare_production_constraints()
         cp_model_.AddLessOrEqual(stored, capacity);
     }
 
+    for (size_t a = 0; a < areas_.size(); ++a)
+    {
+        std::map<std::string, LinearExpr> demand;
+        for (size_t p = 0; p < products_.size(); ++p)
+            for (const auto &[item, rate] : products_[p].area_supply_rates)
+                demand[item] += LinearExpr::Term(
+                    factories_in_area_[p][a],
+                    static_cast<int64_t>(std::ceil(rate * rate_scale - 1e-7)));
+        for (const auto &[item, usage] : demand)
+        {
+            const double limit = areas_[a].source_limit(item);
+            if (std::isfinite(limit))
+                cp_model_.AddLessOrEqual(
+                    usage, static_cast<int64_t>(std::floor(limit * rate_scale + 1e-7)));
+        }
+    }
+
     // Mineral limits
     for (size_t m = 0; m < mineral_limits_.size(); ++m)
     {
@@ -396,10 +447,7 @@ void Solver::declare_production_constraints()
         {
             if (products_[p].mineral_consumption.count(mineral_name))
             {
-                c_mineral += gross_output_[p] *
-                             static_cast<int64_t>(std::ceil(
-                                 products_[p].mineral_consumption.at(mineral_name) * rate_scale -
-                                 1e-7));
+                c_mineral += rate_for(p, products_[p].mineral_consumption.at(mineral_name));
             }
         }
         cp_model_.AddLessOrEqual(c_mineral, mineral_limit);
@@ -448,11 +496,51 @@ void Solver::declare_production_constraints()
     }
 }
 
+void Solver::constrain_anchored_area(size_t a)
+{
+    const auto &area = areas_[a];
+    std::map<std::pair<int, int>, std::vector<size_t>> tile_users;
+    for (size_t p = 0; p < products_.size(); ++p)
+    {
+        if (!eligible_in_area(products_[p], a))
+            continue;
+        const auto &layout = product_layouts_.at(products_[p].layout_key());
+        const auto [ox, oy] = layout.area_origin;
+        const auto count = factories_in_area_[p][a];
+        if (ox < 0 || oy < 0 || ox + layout.bounding_width > area.pac_width ||
+            oy + layout.bounding_height > area.pac_height)
+        {
+            cp_model_.AddEquality(count, 0);
+            continue;
+        }
+        // Each anchored candidate already has a binary copy count and fixed geometry.
+        std::set<std::pair<int, int>> occupied;
+        for (const auto &entity : layout.entities)
+            for (int x = entity.x; x < entity.x + entity.width; ++x)
+                for (int y = entity.y; y < entity.y + entity.height; ++y)
+                    occupied.emplace(x, y);
+        for (const auto &[tile, directions] : layout.conveyor_cells)
+            occupied.insert(tile);
+        for (const auto &[x, y] : occupied)
+            tile_users[{x + ox, y + oy}].push_back(p);
+    }
+    // A group of factories sharing several tiles only needs one conflict constraint.
+    std::set<std::vector<size_t>> conflicts;
+    for (const auto &[tile, users] : tile_users)
+        if (users.size() > 1 && conflicts.insert(users).second)
+        {
+            LinearExpr occupancy;
+            for (const size_t user : users)
+                occupancy += factories_in_area_[user][a];
+            cp_model_.AddLessOrEqual(occupancy, 1);
+        }
+}
+
 void Solver::declare_area_constraints()
 {
     for (size_t a = 0; a < areas_.size(); ++a)
     {
-        if (areas_[a].pac_width * areas_[a].pac_height <= 0 || area_slots_[a].empty())
+        if (areas_[a].pac_width <= 0 || areas_[a].pac_height <= 0)
         {
             for (size_t p = 0; p < products_.size(); ++p)
                 cp_model_.AddEquality(factories_in_area_[p][a], 0);
@@ -460,15 +548,10 @@ void Solver::declare_area_constraints()
         }
         int W_a = areas_[a].pac_width;
         int H_a = areas_[a].pac_height;
-        const auto eligible = [&](const Product &product)
-        {
-            const auto &layout = product_layouts_.at(product.layout_key());
-            return (product.candidate_area.empty() || product.candidate_area == areas_[a].name) &&
-                   (layout.fixed_area.empty() || layout.fixed_area == areas_[a].name);
-        };
+        const auto eligible = [&](const Product &product) { return eligible_in_area(product, a); };
         const bool only_anchored =
-            std::none_of(products_.begin(), products_.end(),
-                         [&](const Product &product) {
+            std::none_of(products_.begin(), products_.end(), [&](const Product &product)
+                         {
                              return eligible(product) &&
                                     product_layouts_.at(product.layout_key()).fixed_area.empty();
                          });
@@ -513,6 +596,12 @@ void Solver::declare_area_constraints()
                                 factories_in_area_[p][a] + factories_in_area_[q][a], 1);
                     }
             }
+
+        if (only_anchored)
+        {
+            constrain_anchored_area(a);
+            continue;
+        }
 
         bool has_top_depot = false;
         int top_x1 = 0, top_x2 = W_a - 1;
@@ -738,36 +827,9 @@ void Solver::declare_area_constraints()
 
         for (const auto &[rotation, usage] : depot_usage)
             cp_model_.AddLessOrEqual(usage, depot_capacity.at(rotation));
-        if (only_anchored)
-        {
-            std::map<std::pair<int, int>, std::vector<IntVar>> tile_users;
-            for (size_t p = 0; p < products_.size(); ++p)
-            {
-                const auto &product = products_[p];
-                if (!eligible(product))
-                    continue;
-                const auto &layout = product_layouts_.at(product.layout_key());
-                std::set<std::pair<int, int>> occupied;
-                for (const auto &entity : layout.entities)
-                    for (int x = entity.x; x < entity.x + entity.width; ++x)
-                        for (int y = entity.y; y < entity.y + entity.height; ++y)
-                            occupied.emplace(x, y);
-                for (const auto &[tile, directions] : layout.conveyor_cells)
-                    occupied.insert(tile);
-                for (const auto &[x, y] : occupied)
-                    tile_users[{x + layout.area_origin.first, y + layout.area_origin.second}]
-                        .push_back(factories_in_area_[p][a]);
-            }
-            for (const auto &[tile, users] : tile_users)
-                if (users.size() > 1)
-                    cp_model_.AddLessOrEqual(LinearExpr::Sum(users), 1);
-        }
-        else
-        {
-            NoOverlap2DConstraint no_overlap = cp_model_.AddNoOverlap2D();
-            for (size_t i = 0; i < x_intervals.size(); ++i)
-                no_overlap.AddRectangle(x_intervals[i], y_intervals[i]);
-        }
+        NoOverlap2DConstraint no_overlap = cp_model_.AddNoOverlap2D();
+        for (size_t i = 0; i < x_intervals.size(); ++i)
+            no_overlap.AddRectangle(x_intervals[i], y_intervals[i]);
 
         for (size_t p = 0; p < products_.size(); ++p)
         {
@@ -839,7 +901,10 @@ bool Solver::solve_model()
     Model model;
     model.Add(NewSatParameters(parameters));
 
-    response_ = SolveCpModel(cp_model_.Build(), &model);
+    const auto &problem = cp_model_.Build();
+    log(LogLevel::Debug, "Regional CP-SAT model: ", problem.variables_size(), " variables, ",
+        problem.constraints_size(), " constraints");
+    response_ = SolveCpModel(problem, &model);
     return response_.status() == CpSolverStatus::OPTIMAL ||
            response_.status() == CpSolverStatus::FEASIBLE;
 }

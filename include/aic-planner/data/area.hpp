@@ -83,9 +83,11 @@ struct Area
     std::string power_pylon;
     bool output_to_depot_bus = false;
     bool allow_pipe_over_belt = false;
+    bool movable_conduit_outlets = false;
 
     static std::vector<Area> read_json(const std::string &filename);
     int64_t installed_facility_count(const std::string &facility) const;
+    double source_limit(const std::string &item) const;
 };
 
 void validate_area_installations(Area &area, const std::vector<Facility> &facilities);

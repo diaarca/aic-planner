@@ -4,6 +4,7 @@
 #include "aic-planner/blueprint/power_coverage.hpp"
 #include "aic-planner/blueprint/conveyor_router.hpp"
 #include "aic-planner/logging.hpp"
+#include "aic-planner/profiling.hpp"
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -432,13 +433,14 @@ bool BlueprintSolver::solve_row_expansion(const PlacementProblem &problem, Facto
         status_ = BlueprintStatus::Timeout;
         return false;
     }
+    StageTimer row_setup(options_.profile, ProfileStage::BlueprintPlacementRowExpansion);
     struct ModulePose
     {
         bool folded;
         int rotation;
     };
     std::vector<ModulePose> poses{{false, 0}};
-    if (!problem.plan.startup_items.empty())
+    if (!problem.plan.startup_stock.empty())
     {
         poses.push_back({false, 90});
         poses.push_back({false, 270});
@@ -507,6 +509,7 @@ bool BlueprintSolver::solve_row_expansion(const PlacementProblem &problem, Facto
     for (const auto &entity : network.entities)
         instance_indices.push_back(counts[entity.type]++);
     const auto original_streams = network.streams;
+    row_setup.stop();
 
     int attempts = 0, cut_rejections = 0, routed_placements = 0;
     for (int width = min_width; width <= problem.grid_w;)
@@ -523,6 +526,7 @@ bool BlueprintSolver::solve_row_expansion(const PlacementProblem &problem, Facto
         int width_attempts = 0;
         while (!trials.empty() && width_attempts < options_.max_attempts && Clock::now() < deadline)
         {
+            StageTimer placement_timer(options_.profile, ProfileStage::BlueprintPlacementRowExpansion);
             auto trial = std::move(trials.front());
             trials.pop_front();
             const bool alternate = trial.graph_index != 0;
@@ -578,22 +582,32 @@ bool BlueprintSolver::solve_row_expansion(const PlacementProblem &problem, Facto
                 ++cut_rejections;
                 continue;
             }
+            placement_timer.stop();
+            StageTimer layout_timer(options_.profile, ProfileStage::BlueprintLayout);
             network.streams = original_streams;
             apply_module_belts(graph, candidate, network, poses[trial.graph_index].folded);
+            layout_timer.stop();
             auto &streams = network.streams;
             const auto routing_start = Clock::now();
             const auto routing_slice = alternate
                                            ? std::min(alternate_time, std::chrono::milliseconds(80))
                                            : std::chrono::milliseconds(80);
             const auto routing_deadline = std::min(deadline, routing_start + routing_slice);
-            const auto routing = route_conveyors(candidate, streams, width, height,
-                                                 routing_deadline, options_.allow_overpasses);
+            const auto route = [&]
+            {
+                const StageTimer timer(options_.profile, ProfileStage::BlueprintRouting);
+                return route_conveyors(candidate, streams, width, height, routing_deadline,
+                                       options_.allow_overpasses);
+            };
+            const auto routing = route();
             auto check_power = [&]
             {
                 ++routed_placements;
-                return !electric_pylon_ ||
-                       place_electric_pylons(candidate, network, *electric_pylon_, width, height,
-                                             {}, deadline);
+                if (!electric_pylon_)
+                    return true;
+                const StageTimer timer(options_.profile, ProfileStage::BlueprintPowerCoverage);
+                return place_electric_pylons(candidate, network, *electric_pylon_, width, height, {},
+                                             deadline);
             };
             bool complete = routing.feasible && check_power();
             if (!complete && Clock::now() < routing_deadline &&
@@ -610,10 +624,7 @@ bool BlueprintSolver::solve_row_expansion(const PlacementProblem &problem, Facto
                     streams = assignments;
                     streams[index].src_port_idx = output;
                     streams[index].dst_port_idx = input;
-                    if (route_conveyors(candidate, streams, width, height, routing_deadline,
-                                        options_.allow_overpasses)
-                            .feasible &&
-                        check_power())
+                    if (route().feasible && check_power())
                     {
                         complete = true;
                         break;
@@ -643,12 +654,16 @@ bool BlueprintSolver::solve_row_expansion(const PlacementProblem &problem, Facto
                 continue;
             }
 
-            candidate.product_name = problem.name;
-            candidate.depot_length = frontage;
-            if (problem.standalone_plant)
-                candidate.normalize();
-            else
-                compact_routed_blueprint(candidate, streams, {}, Clock::time_point::min());
+            {
+                const StageTimer timer(options_.profile, ProfileStage::BlueprintLayout);
+                candidate.product_name = problem.name;
+                candidate.depot_length = frontage;
+                if (problem.standalone_plant)
+                    candidate.normalize();
+            }
+            if (!problem.standalone_plant)
+                compact_routed_blueprint(candidate, streams, {}, Clock::time_point::min(),
+                                         options_.profile);
 
             if (!best.is_conveyor_feasible)
             {

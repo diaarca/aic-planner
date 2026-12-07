@@ -58,24 +58,17 @@ void add_pipe_distribution(const ProductionPlan &plan, FactoryNetwork &network,
         for (const auto &[item, rate] : entity.output_rates)
             if (phase(item) != MaterialPhase::Solid)
                 manufactured[item].push_back({entity.id, rate});
-    for (auto &[item, requests] : pipe_requests)
+    for (auto &entry : pipe_requests)
     {
+        const auto &item = entry.first;
+        auto &requests = entry.second;
         if (!plan.area)
             throw std::invalid_argument("Missing configured area source for " + item);
-        std::vector<const AreaSource *> sites;
-        for (const auto &site : plan.area->sources)
-            if (site.item == item)
-                sites.push_back(&site);
-        std::stable_sort(sites.begin(), sites.end(),
-                         [](const auto *a, const auto *b) { return a->limit > b->limit; });
         std::vector<PipeRequest> producers;
         double external = plan.external_rates.count(item) ? plan.external_rates.at(item) : 0;
-        for (const auto *site : sites)
+        const auto add_outlet = [&](const Facility &facility, double capacity, const AreaSource *site)
         {
-            if (external <= 1e-9)
-                break;
-            const auto &facility = *plan.source_facilities.at(site->facility);
-            const double produced = std::min(external, site->limit / 60);
+            const double produced = std::min(external, capacity);
             FactoryEntity source;
             source.id = entities.size();
             source.name = facility.name + "_" + std::to_string(++counts[facility.name]);
@@ -85,6 +78,7 @@ void add_pipe_distribution(const ProductionPlan &plan, FactoryNetwork &network,
             source.needs_power = facility.needs_power;
             source.outputs = facility.outputs;
             source.site = site;
+            source.external_pipe_source = true;
             source.item_produced = item;
             source.output_rates[item] = produced;
             bind_ports(RecipeProduct{item, produced, phase(item), {}}, source.outputs,
@@ -92,6 +86,26 @@ void add_pipe_distribution(const ProductionPlan &plan, FactoryNetwork &network,
             producers.push_back({source.id, produced});
             entities.push_back(std::move(source));
             external -= produced;
+        };
+        if (plan.movable_conduit_outlet)
+        {
+            while (external > 1e-9)
+                add_outlet(*plan.movable_conduit_outlet, transport_capacity(phase(item)), nullptr);
+        }
+        else
+        {
+            std::vector<const AreaSource *> sites;
+            for (const auto &site : plan.area->sources)
+                if (site.item == item && site.limit > 0)
+                    sites.push_back(&site);
+            std::stable_sort(sites.begin(), sites.end(),
+                             [](const auto *a, const auto *b) { return a->limit > b->limit; });
+            for (const auto *site : sites)
+            {
+                if (external <= 1e-9)
+                    break;
+                add_outlet(*plan.source_facilities.at(site->facility), site->limit / 60, site);
+            }
         }
         if (external > 1e-9)
             throw std::invalid_argument("Insufficient area supply of " + item + " in " +
@@ -149,7 +163,7 @@ void add_pipe_distribution(const ProductionPlan &plan, FactoryNetwork &network,
             int receiver = request.destination;
             const bool dedicated_feed = plan.compact_pipe_distribution && requests.size() == 1 &&
                                         supplied.size() == 1 &&
-                                        !entities[supplied.front().first].site &&
+                                        !entities[supplied.front().first].external_pipe_source &&
                                         entities[supplied.front().first].output_rates.size() == 1;
             if (request.controlled && !dedicated_feed)
             {

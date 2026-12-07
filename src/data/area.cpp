@@ -4,6 +4,7 @@
 #include "aic-planner/data/json_io.hpp"
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <nlohmann/json.hpp>
 #include <set>
 
@@ -46,11 +47,20 @@ std::vector<Area> Area::read_json(const std::string &filename)
         a.pac_depot_height = total_depot_h;
 
         a.area_facilities = item.value("facilities", std::map<std::string, double>{});
+        a.movable_conduit_outlets = item.value("movable_conduit_outlets", false);
         if (item.contains("sources"))
             for (const auto &source : item.at("sources"))
-                a.sources.push_back({source.at("item"), source.at("facility"), source.at("x"),
-                                     source.at("y"), source.at("rotation"), source.at("limit"),
+            {
+                const auto coordinate = [&](const char *key)
+                {
+                    return a.movable_conduit_outlets ? source.value(key, 0)
+                                                     : source.at(key).get<int>();
+                };
+                a.sources.push_back({source.at("item"), source.at("facility"), coordinate("x"),
+                                     coordinate("y"), coordinate("rotation"),
+                                     source.at("limit"),
                                      source.value("conduit_connection", "")});
+            }
         if (item.contains("depot_bus"))
             for (const auto &piece : item.at("depot_bus"))
                 a.depot_bus.push_back(
@@ -111,6 +121,17 @@ int64_t Area::installed_facility_count(const std::string &facility) const
                                          [&](const auto &piece) { return piece.facility == facility; });
 }
 
+double Area::source_limit(const std::string &item) const
+{
+    if (movable_conduit_outlets && item == "item_liquid_water")
+        return std::numeric_limits<double>::infinity();
+    double limit = 0;
+    for (const auto &source : sources)
+        if (source.item == item)
+            limit += source.limit;
+    return limit;
+}
+
 void validate_area_installations(Area &area, const std::vector<Facility> &facilities)
 {
     const auto require = [](bool condition, const std::string &message)
@@ -149,10 +170,17 @@ void validate_area_installations(Area &area, const std::vector<Facility> &facili
     for (const auto &source : area.sources)
     {
         check_rate(source.limit, source.item + " source rate");
+        if (area.movable_conduit_outlets)
+            continue;
         const auto [width, height] =
             dimensions(source.facility, source.x, source.y, source.rotation);
         reserve(source.x, source.y, width, height);
     }
+    if (area.movable_conduit_outlets)
+        require(std::any_of(facilities.begin(), facilities.end(),
+                            [](const Facility &facility)
+                            { return facility.name == "udpipe_unloader_1"; }),
+                "Movable conduit outlets require udpipe_unloader_1 in " + area.name);
     for (const auto &[environment, climate] : area.climates)
     {
         require(environment > 0 && !climate.gas.empty() && climate.range_x >= 0 &&

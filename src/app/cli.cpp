@@ -7,11 +7,11 @@ namespace aic
 {
 std::string cli_usage()
 {
-    return "Usage: aic_planner [--log-level error|warning|info|debug] [--validate] [--no-layouts] "
+    return "Usage: aic_planner [--log-level error|warning|info|debug] [--profile] [--validate] "
            "[--list-products] [--product name] [--blueprints-only] [--solve-seconds seconds] "
            "[--show-recipe-graph] [--show-production-network] [--show-blueprints] "
-           "[--blueprint-algorithm cp-sat|cp-sat-grouped|row-expansion] "
-           "[--blueprint-size WIDTHxHEIGHT] [--depot-plants|--embedded-plants] "
+           "[--blueprint-algorithm cp-sat|cp-sat-grouped|row-expansion|greedy] "
+           "[--blueprint-size WIDTHxHEIGHT] [--depot-plants|--embedded-plants] [--depot-components] "
            "[--placement-seconds seconds] "
            "[--compact-seconds seconds] "
            "[--export-enkad directory] [--seed-loop seed] "
@@ -81,6 +81,8 @@ CliOptions parse_cli(int argc, const char *const argv[])
             else
                 options.compact_seconds = seconds;
         }
+        else if (argument == "--depot-components")
+            options.depot_components = true;
         else if (argument == "--product")
             set_target(TargetKind::SaleProduct, value());
         else if (argument == "--blueprint-algorithm")
@@ -90,11 +92,13 @@ CliOptions parse_cli(int argc, const char *const argv[])
                 options.blueprint_algorithm = BlueprintAlgorithm::CpSat;
             else if (algorithm == "cp-sat-grouped" || algorithm == "staged")
                 options.blueprint_algorithm = BlueprintAlgorithm::CpSatGrouped;
+            else if (algorithm == "greedy")
+                options.blueprint_algorithm = BlueprintAlgorithm::Greedy;
             else if (algorithm == "row-expansion")
                 options.blueprint_algorithm = BlueprintAlgorithm::RowExpansion;
             else
                 throw std::invalid_argument("Unknown blueprint algorithm '" + algorithm +
-                                            "'; choose cp-sat, cp-sat-grouped, or row-expansion");
+                                            "'; choose cp-sat, cp-sat-grouped, row-expansion, or greedy");
         }
         else if (argument == "--blueprint-size")
         {
@@ -127,8 +131,8 @@ CliOptions parse_cli(int argc, const char *const argv[])
             set_command(Command::ListSeedLoops);
         else if (argument == "--validate")
             set_command(Command::Validate);
-        else if (argument == "--no-layouts")
-            options.no_layouts = true;
+        else if (argument == "--profile")
+            options.profile = true;
         else if (argument == "--show-recipe-graph")
             options.show_recipe_graph = true;
         else if (argument == "--show-production-network")

@@ -69,11 +69,19 @@ class BlueprintSolver
                          BlueprintLayout &layout);
     bool solve_row_expansion(const PlacementProblem &problem, FactoryNetwork network,
                              BlueprintLayout &layout);
+    bool solve_greedy(const PlacementProblem &problem, const FactoryNetwork &network,
+                      BlueprintLayout &layout);
     bool solve_cp_sat(const PlacementProblem &problem, const FactoryNetwork &network,
                       BlueprintLayout &layout);
+    enum class PlacementPass
+    {
+        Standard,
+        Feasibility,
+        CompactProbe
+    };
     bool solve_cp_sat_placement(const PlacementProblem &problem, FactoryNetwork network,
                                 const std::map<int, std::vector<int>> &stages, BlueprintLayout &layout,
-                                bool feasibility_only = false, bool columns = false);
+                                PlacementPass pass = PlacementPass::Standard, bool columns = false);
     static PlacedBlueprintEntity place_entity(const FactoryEntity &entity, int x, int y,
                                                int rotation, int instance_index);
 };

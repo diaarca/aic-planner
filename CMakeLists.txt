@@ -23,6 +23,8 @@ if(BUILD_TESTING)
         -s "${PROJECT_SOURCE_DIR}/tests" -p "test_*.py")
     add_test(NAME validate_fixture COMMAND aic_planner --validate "${PROJECT_SOURCE_DIR}/data/test")
     add_test(NAME validate_catalog_region COMMAND aic_planner --validate "${PROJECT_SOURCE_DIR}/data/valley_iv")
-    add_test(NAME valley_blueprints COMMAND aic_planner --blueprints-only --no-layouts "${PROJECT_SOURCE_DIR}/data/valley_iv")
-    set_tests_properties(valley_blueprints PROPERTIES TIMEOUT 240)
+    add_test(NAME valley_blueprints COMMAND aic_planner --blueprints-only
+        "${PROJECT_SOURCE_DIR}/data/valley_iv")
+    set_tests_properties(valley_blueprints PROPERTIES
+        TIMEOUT 240 FAIL_REGULAR_EXPRESSION "BLUEPRINT 2D TERMINAL MAP")
 endif()

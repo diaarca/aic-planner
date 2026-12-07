@@ -8,6 +8,8 @@
 
 namespace aic
 {
+struct PlannerProfile;
+
 enum class SeedLoopRole
 {
     None,
@@ -40,6 +42,7 @@ struct ProductionPlan
     std::map<std::string, MaterialPhase> phases;
     const Area *area = nullptr;
     std::map<std::string, const Facility *> source_facilities;
+    const Facility *movable_conduit_outlet = nullptr;
     const Facility *disperser = nullptr;
     const Facility *projector = nullptr;
     const Facility *pipe_splitter = nullptr;
@@ -53,7 +56,6 @@ struct ProductionPlan
 
     std::set<std::string> depot_plants;
     std::set<std::string> depot_intermediates;
-    std::vector<std::string> startup_items;
     std::map<std::string, int> startup_stock;
 
     void print(std::ostream &out, const std::string &target) const;
@@ -66,11 +68,12 @@ class RecipeGraph
 {
   public:
     RecipeGraph(const std::vector<Facility> &facilities, const std::vector<Mineral> &resources,
-                bool automatic = false, const Area *area = nullptr);
-    const Recipe *find_recipe(const std::string &item, const Facility *&facility) const;
+                bool automatic = false, const Area *area = nullptr,
+                PlannerProfile *profile = nullptr);
     const Facility &facility(const std::string &name) const;
     bool is_resource(const std::string &item) const;
-    std::set<std::string> depot_inputs_for(const std::string &target) const;
+    std::set<std::string> depot_inputs_for(const std::string &target,
+                                           const std::vector<Area> *component_areas = nullptr) const;
     std::vector<SeedLoopSpec> seed_loops() const;
     ProductionPlan plan_target(const std::string &target,
                                const std::set<const Recipe *> &excluded_final = {},
@@ -80,7 +83,6 @@ class RecipeGraph
                                int final_instances = 1,
                                const Recipe *excluded_recipe = nullptr) const;
     bool has_alternative(const Recipe &recipe) const;
-    void validate_target(const std::string &item) const;
 
   private:
     std::map<std::string, std::vector<std::pair<const Facility *, const Recipe *>>> recipes_;
@@ -89,6 +91,6 @@ class RecipeGraph
     const Area *area_;
     std::map<std::string, const Facility *> facilities_;
     bool automatic_ = false;
-    mutable std::map<std::string, std::pair<const Facility *, const Recipe *>> selected_;
+    PlannerProfile *profile_;
 };
 } // namespace aic

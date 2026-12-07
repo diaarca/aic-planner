@@ -1,4 +1,4 @@
-# Game data maintenance
+# Planner datasets
 
 ## Source and artifacts
 
@@ -27,7 +27,7 @@ python3 tools/import_catalog.py --version 1.7.2@12153128-4 > changes.json
 ctest --test-dir build --output-on-failure
 ```
 
-The report lists added, removed, and changed facility, recipe, item, region, and fuel IDs, plus imported recipe mechanics that require further solver support. This is a catalog-level report: runtime dependency and stream-allocation checks can identify additional unsupported chains.
+The report lists added, removed, and changed facility, recipe, item, region, and fuel IDs, plus imported recipe mechanics that require further solver support. Runtime dependency and stream-allocation checks can identify additional unsupported chains.
 
 Downloads are cached in `.cache/akedata`. Ordinary online updates fetch the manifest but reuse cached tables for the selected version. Use `--refresh` to redownload those tables; use `--offline` with the same `--cache` directory to regenerate from cached inputs. `--output` and `--aliases` accept alternative paths for review or experiments. A fresh cache cannot regenerate offline. The complete output is replaced atomically only after every table parses and conversion succeeds. A failed or interrupted refresh leaves the previous catalog intact; partial valid cache downloads may be retained.
 
@@ -68,21 +68,51 @@ A catalog-backed region needs a market ID, not a manual list of products and pri
 
 `domain_1` is Valley IV and `domain_2` is Wuling in the checked-in source snapshot. `catalog.regions[].products` lists the complete imported product/price coverage; `outposts[].levels[].offers` preserves the exact prices and eligibility conditions. Valley IV has 14 distinct products. Wuling has 12 permanent products plus four event products.
 
-All permanent outposts default to their highest configured level, for the default planner. Optional `settlement_levels` maps outpost IDs to actual levels; zero means locked. The loader uses only that level's offers. `active_activities` and `active_time_ids` explicitly enable conditional offers; their defaults are empty, so event or time-gated offers are retained in the catalog but not assumed active. Different regional currencies never enter the same objective. If more than one eligible outpost buys the same item, the objective uses the highest available price. Cash-pool capacities/replenishment are preserved, but outpost cash limits and liaison bonuses are not yet constraints on the production objective.
+Permanent outposts default to their highest configured level. Optional `settlement_levels` maps outpost IDs to actual levels, with zero meaning locked. The loader uses only that level's offers. `active_activities` and `active_time_ids` enable conditional offers and default to empty. If multiple eligible outposts buy the same item, the objective uses the highest available price in the region's currency. The catalog retains cash-pool capacity and replenishment. The production objective uses eligible prices before cash limits and liaison bonuses.
 
-Products, sale prices, and battery fuels load directly from the catalog. `data/valley_iv/products.json` and `fuels.json` are no longer needed. Use `aic_planner --list-products data/valley_iv` to inspect the full objective input. Source `FactoryItemTable.value` is a logistics value, not a sale price; only outpost `rewardMoneyCount` supplies sale prices.
+Products, sale prices, and battery fuels load directly from the catalog. Use `aic_planner --list-products data/valley_iv` to inspect the full objective input. Outpost `rewardMoneyCount` supplies sale prices. `FactoryItemTable.value` supplies the logistics value.
 
-All facilities and recipes are candidates by default, filtered by facility placement domains and the region's available machine modes. Optional `enabled_facilities` and `enabled_recipes` constrain those candidates with upstream IDs. Automatic selection balances eligible recipe alternatives, including productive recycling loops. Some Wuling mechanics charge a fixed feed per installed machine and use a mixed-integer balance. An explicit recipe allowlist retains strict ambiguity checking. External solid supplies come from the regional supply list or a generated Depot supplier. Gas and liquids can come from configured local sites. The market list retains products whose recipes or inputs are currently unavailable. [Blueprint model](../NEW_BLUEPRINT_MODEL.md) · [Wuling setup](WULING.md)
+Facility placement domains and available machine modes filter the eligible recipes. Optional `enabled_facilities` and `enabled_recipes` restrict those candidates by upstream ID. An explicit recipe allowlist retains strict ambiguity checking. The market list retains products whose recipes or inputs are currently unavailable. [Recipe balance model](MODELS.md#recipe-balance)
 
 The protocol stash and depot unloader are explicit catalog infrastructure facilities. Their geometry and power come from the selected records; the unloader output is oriented toward the factory.
 
-Catalog paths are relative to the dataset directory. Resource entries may use upstream item IDs or compatibility names. Supply limits are items per minute; recipe times and fuel durations are seconds. `storage` is per-item capacity with the existing 48-hour horizon. Prices support three decimal places. Power uses integer game units; fuel durations are positive integer seconds with bounded common-denominator scaling. Fractional resource and production-time coefficients are conservatively rounded at a scale of one million.
+Catalog paths are relative to the dataset directory. Resource entries may use upstream item IDs or compatibility names. Supply limits are in items per minute. Recipe times and fuel durations are in seconds. Power uses integer game units, fuel durations are positive whole seconds, and prices support three decimal places. `storage` is per-item capacity over a 48-hour horizon. Wuling requires positive storage and an explicit `base_power`. [Regional integer scaling and rounding](MODELS.md#integer-scaling-and-rounding)
 
 Depot segments use inclusive endpoints on x=0, x=width, y=0, or y=height. Only one continuous segment per area edge is currently supported. Width and height are integer tiles. Movable factories that use static unloaders need a compatible Depot segment. Valley IV crop and seed loops can be placed without Depot frontage. Wuling uses fixed Depot Bus attachments for local unloading and loading.
 
-Static infrastructure is an `areas.json` `facilities` map from enabled facility IDs or planner names to integer counts. Its power is taken from the selected facility definitions.
+Each area has a unique `area` name and a grid defined by `pac_width` and `pac_height`. Coordinates increase east and north from the southwest tile at `(0, 0)`. Facility positions specify the southwest corner of the rotated footprint, with rotation in clockwise multiples of 90 degrees. Static infrastructure is an `areas.json` `facilities` map from facility IDs or planner names to integer counts. Its power draw comes from the facility definitions. Set `base_power` to the fixed generation available before those configured loads and the generated factories.
 
 The importer records unlock and market data but does not infer the player's current progression, mining availability, or infrastructure counts. Maximum permanent unlocks are the configured default; player-specific supplies and infrastructure remain explicit.
+
+## Wuling reference dataset
+
+The checked-in [areas](../data/wuling/areas.json) describe an expanded City Core and four Sub-PACs, with fixed Depot Bus geometry and movable conduit outlets. The [regional configuration](../data/wuling/region.json) sets solid inputs, base power, storage, and facility caps. Match these settings to your save before using the plan.
+
+| Area | Grid | Depot Bus port / section caps | Finite local supply per minute |
+| --- | --- | --- | --- |
+| Wuling City Core | 80 × 80 | 2 / 25 | 60 Inergen |
+| Jingyu Valley | 50 × 50 | 2 / 12 | 20 Inergen |
+| Marker Stone | 50 × 50 | 2 / 12 | 20 Inergen, 60 Precipitation Acid |
+| Yinglung Pass | 50 × 50 | 2 / 12 | 60 Inergen, 150 Xiragen, 60 Precipitation Acid |
+| Old Dam | 65 × 65 | 3 / 35 | 20 Xiragen |
+
+Yinglung Pass's Xiragen budget combines 100/min from the North Wuling Exclusion Zone and 50/min from Snowy Forest. The reference budgets are planning inputs. Adapt bus and grid limits to your purchased upgrades and record sustainable extraction rates for your connections. [AIC Steward upgrades](https://endfield.wiki.gg/wiki/AIC_Steward) · [Yinglung feeds](https://endfieldhub.org/guides/restore-factory-after-chubby-lung-attacks) · [Old Dam sources](https://endfieldhub.org/guides/exclusion-zone-rebuilding-south-blueprint)
+
+| Area field | Configuration |
+| --- | --- |
+| `depot_bus` | List fixed ports (`log_hongs_bus_source`) and sections (`log_hongs_bus`) by `facility`, `x`, `y`, and `rotation`. Leave room for loaders and unloaders on exposed sides. The planner reserves the ground footprint and allows overhead pipes. |
+| `depot_limits` | Map facility IDs for ports, sections, loaders, or unloaders to configured caps. The validator checks preinstalled counts and the regional solver counts fixed and generated facilities together. |
+| `output_to_depot_bus` | Use a Depot Loader for a sale factory's output instead of a Protocol Stash. The factory needs a compatible additional attachment. |
+| `allow_pipe_over_belt` | Permit a straight elevated pipe to cross a straight belt perpendicularly wherever geometry allows. |
+| `movable_conduit_outlets`, `sources` | In movable mode, outlets are placed with the factory, water is unlimited upstream, and `sources` supplies finite area budgets. In fixed mode, enter source coordinates and rotation as well as item, facility, and rate. |
+| `climates` | List recipe environment IDs and their matching gas, units/minute, and coverage extensions `range_x` and `range_y` beyond the disperser footprint. Stable uses Inergen. |
+| `array_fields` | Configure supported `L`, `T`, or `E` conversions with `belt_rotation`, sustainable `cycle_seconds`, and projector mode, offsets, rotation, and Xiragen feed. E fields require matching L and T projections. |
+| `rebuilding_port` | Record the delivery port's `x`, `y`, and `rotation`. Set delivery rates by item in the region's `rebuilding_orders`. |
+| `power_pylon` | Select the area pylon. Wuling defaults to the Xiranite Pylon (`power_diffuser_2`, displayed as `XP`). |
+
+Each source uses `item`, `facility`, and `limit` in units/minute. For an external conduit, use the matching `udpipe_unloader_1` or `udpipe_unloader_2` and a unique `conduit_connection` name across the region. Divide the sustainable rate when several connections draw from the same upstream supply. The planner checks each outlet's throughput and sums the full-speed factory demands against each area's budget. Connect those outlets to the configured supply in game.
+
+The [synthetic Wuling fixture](../tests/fixtures/wuling/areas.json) illustrates climate and Array fields with test geometry. Use `--validate` to check a modified dataset's material plans. Use `--show-blueprints` to inspect the fixed Depot Bus, occupied factory tiles, and local routing, and check the regional **Depot Facility Limits** report for configured caps. [Planner diagnostics](PLANNER.md#trace-a-planning-run)
 
 ## Fixed test data
 
@@ -90,7 +120,7 @@ The importer records unlock and market data but does not infer the player's curr
 
 `tests/fixtures/akedata_sample.json` contains only a small set of source mechanics and localization names from snapshot `1.6.4@11529267-11`, used for offline importer regression checks. It is independent of future provider changes.
 
-The runtime reads regional supplies from `region.json`. Valley IV regression coverage includes all 14 sale blueprints. Wuling tests cover physical pipe routes, climate placement, Depot Bus attachments, and required supplier plans. The shipped Wuling dataset is a reference scenario that can be adjusted to the player's build. See the [Wuling setup guide](WULING.md).
+The regression suite covers the Valley IV sale blueprints and Wuling mechanics including physical pipe routes, climate placement, Depot Bus attachments, and required supplier plans.
 
 To explicitly regenerate a self-contained fixture from a catalog-backed region:
 

@@ -126,6 +126,60 @@ bool BlueprintLayout::overlaps_depot_bus(const std::vector<DepotBusPiece> &bus,
     return false;
 }
 
+void BlueprintLayout::rotate_half_turn()
+{
+    const auto turn = [&](std::pair<int, int> cell)
+    { return rotate_cell(cell.first, cell.second, bounding_width, bounding_height, 180); };
+
+    for (auto &entity : entities)
+        entity = rotate_entity(entity, bounding_width, bounding_height, 180);
+    decltype(conveyor_cells) rotated_cells;
+    for (const auto &[cell, mask] : conveyor_cells)
+        rotated_cells.emplace(turn(cell), rotate_conveyor_mask(mask, 180));
+    conveyor_cells = std::move(rotated_cells);
+    decltype(conveyor_items) rotated_items;
+    for (const auto &[cell, item] : conveyor_items)
+        rotated_items.emplace(turn(cell), item);
+    conveyor_items = std::move(rotated_items);
+    for (auto &path : conveyor_paths)
+        for (auto &cell : path)
+            cell = turn(cell);
+    for (auto *cells : {&conveyor_overpasses, &pipe_overpasses, &pipe_belt_crossings})
+        for (auto &cell : *cells)
+            cell = turn(cell);
+
+    // Climate coordinates are absolute. Keep the same origin until the turned pose is bound.
+    for (auto *rectangles : {&needed_climates, &emitted_climates})
+        for (auto &rectangle : *rectangles)
+        {
+            const auto corner = turn({rectangle.x - area_origin.first + rectangle.width - 1,
+                                      rectangle.y - area_origin.second + rectangle.height - 1});
+            rectangle.x = area_origin.first + corner.first;
+            rectangle.y = area_origin.second + corner.second;
+        }
+    depot_bus.clear();
+    blocked_tiles.clear();
+    alternate_sites.clear();
+}
+
+void BlueprintLayout::bind_to_area(const Area &area, std::pair<int, int> origin)
+{
+    for (auto *rectangles : {&needed_climates, &emitted_climates})
+        for (auto &rectangle : *rectangles)
+        {
+            rectangle.x += origin.first - area_origin.first;
+            rectangle.y += origin.second - area_origin.second;
+        }
+    fixed_area = area.name;
+    area_origin = origin;
+    depot_bus = area.depot_bus;
+    for (auto &piece : depot_bus)
+    {
+        piece.x -= origin.first;
+        piece.y -= origin.second;
+    }
+}
+
 std::pair<int, int> BlueprintLayout::normalize()
 {
     if (entities.empty() && conveyor_cells.empty())
