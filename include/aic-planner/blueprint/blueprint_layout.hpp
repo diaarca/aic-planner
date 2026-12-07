@@ -65,7 +65,6 @@ struct BlueprintLayout
 {
     std::string product_name;
     double output_per_minute = 0;
-    std::vector<std::string> startup_items;
     std::map<std::string, int> startup_stock;
     std::map<std::string, double> coproducts_per_minute;
     int bounding_width = 0;

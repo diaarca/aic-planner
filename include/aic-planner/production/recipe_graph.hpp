@@ -56,7 +56,6 @@ struct ProductionPlan
 
     std::set<std::string> depot_plants;
     std::set<std::string> depot_intermediates;
-    std::vector<std::string> startup_items;
     std::map<std::string, int> startup_stock;
 
     void print(std::ostream &out, const std::string &target) const;
@@ -71,7 +70,6 @@ class RecipeGraph
     RecipeGraph(const std::vector<Facility> &facilities, const std::vector<Mineral> &resources,
                 bool automatic = false, const Area *area = nullptr,
                 PlannerProfile *profile = nullptr);
-    const Recipe *find_recipe(const std::string &item, const Facility *&facility) const;
     const Facility &facility(const std::string &name) const;
     bool is_resource(const std::string &item) const;
     std::set<std::string> depot_inputs_for(const std::string &target,
@@ -85,7 +83,6 @@ class RecipeGraph
                                int final_instances = 1,
                                const Recipe *excluded_recipe = nullptr) const;
     bool has_alternative(const Recipe &recipe) const;
-    void validate_target(const std::string &item) const;
 
   private:
     std::map<std::string, std::vector<std::pair<const Facility *, const Recipe *>>> recipes_;
@@ -95,6 +92,5 @@ class RecipeGraph
     std::map<std::string, const Facility *> facilities_;
     bool automatic_ = false;
     PlannerProfile *profile_;
-    mutable std::map<std::string, std::pair<const Facility *, const Recipe *>> selected_;
 };
 } // namespace aic

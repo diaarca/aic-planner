@@ -594,11 +594,11 @@ void BlueprintLayout::print() const
     if (std::any_of(conveyor_cells.begin(), conveyor_cells.end(),
                     [&](const auto &entry) { return depot_tiles.count(entry.first); }))
         std::cout << "  Colored routes on the Depot Bus background are overhead pipes.\n";
-    if (!startup_items.empty())
+    if (!startup_stock.empty())
     {
         std::cout << "  Initial stock required to start recycling loops:";
-        for (const auto &item : startup_items)
-            std::cout << ' ' << startup_stock.at(item) << 'x' << item;
+        for (const auto &[item, count] : startup_stock)
+            std::cout << ' ' << count << 'x' << item;
         std::cout << '\n';
     }
 

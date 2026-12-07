@@ -601,7 +601,7 @@ bool BlueprintSolver::solve_plan(Product &product, BlueprintLayout &layout,
     }
 
     const bool complex_network =
-        !plan.startup_items.empty() ||
+        !plan.startup_stock.empty() ||
         std::any_of(plan.steps.begin(), plan.steps.end(),
                     [&](const ProductionStep &step)
                     {
@@ -616,23 +616,24 @@ bool BlueprintSolver::solve_plan(Product &product, BlueprintLayout &layout,
     {
         const StageTimer timer(options_.profile, ProfileStage::BlueprintLayout);
         layout.output_per_minute = plan.target_rate * 60;
-        layout.startup_items = plan.startup_items;
         layout.startup_stock = plan.startup_stock;
         layout.coproducts_per_minute.clear();
         for (const auto &[item, rate] : plan.coproduct_rates)
             layout.coproducts_per_minute[item] = rate * 60;
         if (options_.algorithm == BlueprintAlgorithm::RowExpansion)
             add_plant_transit_stock(network, layout);
-        for (const auto &item : layout.startup_items)
+        for (const auto &stock : layout.startup_stock)
         {
-            const bool seed_feed = std::any_of(plan.steps.begin(), plan.steps.end(), [&](const auto &step)
-            {
-                return step.facility->name == "seed_picking_unit" &&
-                       std::any_of(step.recipe->ingredients.begin(), step.recipe->ingredients.end(),
-                                   [&](const auto &ingredient) { return ingredient.item == item; });
-            });
-            log(LogLevel::Info, blueprint_name, ": initialize recycling with ",
-                layout.startup_stock.at(item), " x ", item,
+            const auto &item = stock.first;
+            const bool seed_feed = std::any_of(
+                plan.steps.begin(), plan.steps.end(), [&](const auto &step)
+                {
+                    return step.facility->name == "seed_picking_unit" &&
+                           std::any_of(step.recipe->ingredients.begin(), step.recipe->ingredients.end(),
+                                       [&](const auto &ingredient) { return ingredient.item == item; });
+                });
+            log(LogLevel::Info, blueprint_name, ": initialize recycling with ", stock.second,
+                " x ", item,
                 seed_feed ? " in the seed-picking units (once)" : " in the recycling circuit (once)");
         }
         if (plan.area)

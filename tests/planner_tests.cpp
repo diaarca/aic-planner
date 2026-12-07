@@ -254,32 +254,32 @@ void routed_compaction()
 void dependencies(const Dataset &fixture)
 {
     RecipeGraph graph(fixture.facilities, fixture.region.resources);
-    graph.validate_target("sc_valley_battery");
-    rejects([&] { graph.validate_target("unknown_ingredient"); }, "declared resource");
+    graph.plan_target("sc_valley_battery");
+    rejects([&] { graph.plan_target("unknown_ingredient"); }, "declared resource");
     auto facilities = fixture.facilities;
     facilities[0].recipes.push_back(facilities[0].recipes.front());
     RecipeGraph ambiguous(facilities, fixture.region.resources);
-    rejects([&] { ambiguous.validate_target("ferrium_part"); }, "Ambiguous recipes");
+    rejects([&] { ambiguous.plan_target("ferrium_part"); }, "Ambiguous recipes");
     facilities[0].recipes.back().ingredients[0].item = "missing_ingredient";
     RecipeGraph automatic(facilities, fixture.region.resources, true);
-    automatic.validate_target("ferrium_part");
-    const Facility *chosen_facility = nullptr;
-    const Recipe *chosen = automatic.find_recipe("ferrium", chosen_facility);
-    check(chosen && chosen->ingredients[0].item == "ferrium_ore",
+    const auto automatic_plan = automatic.plan_target("ferrium_part");
+    check(std::any_of(automatic_plan.steps.begin(), automatic_plan.steps.end(),
+                      [&](const ProductionStep &step)
+                      { return step.recipe == &facilities[0].recipes.front(); }),
           "Automatic selection must skip unusable alternatives rather than depending on source "
           "order");
     facilities = fixture.facilities;
     facilities[0].recipes[0].ingredients[0].item = "ferrium_part";
     RecipeGraph cyclic(facilities, fixture.region.resources);
-    rejects([&] { cyclic.validate_target("ferrium_part"); }, "Infeasible production balance");
+    rejects([&] { cyclic.plan_target("ferrium_part"); }, "Infeasible production balance");
     facilities = fixture.facilities;
     facilities[0].recipes[0].unsupported_reasons = {"environment requirement"};
     RecipeGraph unsupported(facilities, fixture.region.resources);
-    rejects([&] { unsupported.validate_target("ferrium_part"); }, "environment requirement");
+    rejects([&] { unsupported.plan_target("ferrium_part"); }, "environment requirement");
     facilities = fixture.facilities;
     facilities[0].inputs[0].type = TransportMedium::Pipe;
     RecipeGraph pipes(facilities, fixture.region.resources);
-    rejects([&] { pipes.validate_target("ferrium_part"); }, "pipe transport");
+    rejects([&] { pipes.plan_target("ferrium_part"); }, "pipe transport");
     facilities = fixture.facilities;
     auto &refinery = facilities.front();
     auto faster_recipe = refinery.recipes.front();
@@ -413,7 +413,7 @@ void production_flows(const Dataset &data)
                   "Steady-state conservation failed for " + product.name + ": " + item);
         if (product.name.find("buck_capsule") != std::string::npos ||
             product.name.find("canned_citrome") != std::string::npos)
-            check(!plan.startup_items.empty(),
+            check(!plan.startup_stock.empty(),
                   "Crop recipes must expose the initial-stock requirement");
         const auto network = build_factory_network(
             plan, product.name, graph.facility("protocol_stash"), graph.facility("unloader"));
@@ -583,7 +583,7 @@ void standalone_seed_loop(const Dataset &data)
           "The standalone seed blueprint reports its 30 seeds/minute export rate");
     check(layout.depot_length == 0 && target.mineral_consumption.empty(),
           "No depot frontage or ongoing external material supply");
-    check(layout.startup_stock == plan.startup_stock && layout.startup_items == plan.startup_items,
+    check(layout.startup_stock == plan.startup_stock,
           "Compaction preserves the startup inventory");
     check(layout.is_conveyor_feasible && !layout.conveyor_cells.empty(),
           "The standalone seed blueprint has a physical route");
@@ -1639,9 +1639,6 @@ int main(int argc, char **argv)
         dependencies(fixture);
         invalid_datasets(root);
         const auto imported = Dataset::load(root / "data/valley_iv");
-        RecipeGraph graph(imported.facilities, imported.region.resources,
-                          imported.automatic_recipes);
-        graph.validate_target("sc_valley_battery");
         check(imported.products.size() == 14,
               "All Valley IV sale products must be loaded automatically");
         std::map<std::string, double> prices;

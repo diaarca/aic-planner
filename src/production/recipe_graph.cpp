@@ -60,22 +60,6 @@ bool RecipeGraph::is_resource(const std::string &item) const
 {
     return resources_.count(item) != 0 || local_limits_.count(item) != 0;
 }
-const Recipe *RecipeGraph::find_recipe(const std::string &item, const Facility *&facility) const
-{
-    facility = nullptr;
-    if (selected_.count(item))
-    {
-        facility = selected_.at(item).first;
-        return selected_.at(item).second;
-    }
-    auto found = recipes_.find(item);
-    if (found == recipes_.end())
-        return nullptr;
-    if (found->second.size() != 1)
-        throw std::invalid_argument("Ambiguous recipes for '" + item + "'");
-    facility = found->second.front().first;
-    return found->second.front().second;
-}
 
 std::vector<SeedLoopSpec> RecipeGraph::seed_loops() const
 {
@@ -687,7 +671,6 @@ ProductionPlan RecipeGraph::plan_target(const std::string &target,
         if (facilities_.count("log_pipe_conditioner"))
             plan.pipe_valve = &facility("log_pipe_conditioner");
     }
-    selected_.clear();
     for (size_t index = 0; index < choices.size(); ++index)
     {
         const double rate = rates[index]->solution_value();
@@ -700,8 +683,6 @@ ProductionPlan RecipeGraph::plan_target(const std::string &target,
         if (count > 200)
             throw std::invalid_argument("Production plan exceeds the supported machine budget");
         plan.steps.push_back({machine, recipe, rate, count, {}, SeedLoopRole::None});
-        for (const auto &product : recipe->products)
-            selected_[product.item] = {machine, recipe};
         if (climate_for(*recipe))
             plan.disperser = &facility("vaporizer_1");
         if (field_for(*recipe))
@@ -834,7 +815,6 @@ ProductionPlan RecipeGraph::plan_target(const std::string &target,
         active.erase(item);
     };
     visit(target);
-    plan.startup_items.assign(startup.begin(), startup.end());
     for (const auto &item : startup)
         for (const auto &step : plan.steps)
             for (const auto &ingredient : step.recipe->ingredients)
@@ -846,9 +826,6 @@ ProductionPlan RecipeGraph::plan_target(const std::string &target,
             plan.startup_stock.erase(loop.seed);
     for (const auto &[flower, count] : initial_flowers)
         plan.startup_stock[flower] = count;
-    plan.startup_items.clear();
-    for (const auto &[item, count] : plan.startup_stock)
-        plan.startup_items.push_back(item);
     for (const auto &step : plan.steps)
         log(LogLevel::Debug, target, ": ", step.recipe->name, " x", step.instances, " at ",
             step.cycles_per_second, " cycles/s",
@@ -860,10 +837,5 @@ bool RecipeGraph::has_alternative(const Recipe &recipe) const
 {
     return std::any_of(recipe.products.begin(), recipe.products.end(), [&](const auto &output)
                        { return recipes_.at(output.item).size() > 1; });
-}
-
-void RecipeGraph::validate_target(const std::string &target) const
-{
-    (void)plan_target(target);
 }
 } // namespace aic

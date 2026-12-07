@@ -440,7 +440,7 @@ bool BlueprintSolver::solve_row_expansion(const PlacementProblem &problem, Facto
         int rotation;
     };
     std::vector<ModulePose> poses{{false, 0}};
-    if (!problem.plan.startup_items.empty())
+    if (!problem.plan.startup_stock.empty())
     {
         poses.push_back({false, 90});
         poses.push_back({false, 270});
