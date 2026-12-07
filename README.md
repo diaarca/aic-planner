@@ -112,7 +112,7 @@ nix shell nixpkgs#samply -c samply record ./build/bin/aic_planner data/wuling
 
 `--validate` checks inputs and material balances without running placement. Invalid datasets and unsupported explicitly selected recipe chains fail validation. With automatic recipes, unsupported targets are reported and counted. Ordinary planning skips unsupported targets and fails if no blueprint can be generated or the regional solve fails.
 
-Valley IV defaults to row expansion. Wuling defaults to grouped CP-SAT and also supports the experimental greedy placer. Both regions default to standalone crop loops that supply factories through the regional Depot.
+Valley IV defaults to row expansion. Wuling uses area-local logistics and supports both CP-SAT modes and the experimental greedy placer. Its default is grouped CP-SAT. Both regions default to standalone crop loops that supply factories through the regional Depot.
 
 - `--blueprint-algorithm row-expansion` packs dependency levels with minimal spacing and adds vertical room for belts and pylons before widening. It can retry unused ports and use routing conflicts to choose which gaps to expand.
 - `--blueprint-algorithm cp-sat` uses general CP-SAT placement. `--blueprint-algorithm cp-sat-grouped` also tries grouping facilities by dependency level before general placement.
@@ -122,7 +122,7 @@ Valley IV defaults to row expansion. Wuling defaults to grouped CP-SAT and also 
 
 For area-anchored networks with up to 12 material streams, both CP-SAT modes first try a short search that minimizes facility bounds and Manhattan distances between ports. The search relaxes uniform spacing and grouped orientations. The planner accepts a candidate after routing and power checks and continues with the regular search if the attempt runs out of time or fails those checks. The profiler reports this search as `CP-SAT compact probe`.
 
-For eligible movable layouts, the planner closes gaps by shortening straight belts across empty grid lines. `--compact-seconds` gives those searches extra time to improve a feasible layout. Greedy and CP-SAT prioritize footprint area and then transport tiles. Greedy can use the extra time to test more grid placements, including in anchored areas. Row expansion prioritizes width along the depot edge, then area and belt length. The regional solver uses the selected dimensions.
+For eligible movable layouts, the planner closes gaps by shortening straight belts across unprotected grid lines. `--compact-seconds` gives eligible searches extra time to improve a feasible layout. Greedy and CP-SAT prioritize footprint area and then transport tiles. Greedy can use the extra time to test more grid placements, including in anchored areas. Row expansion prioritizes width along the Depot edge, then area and belt length. [Placement and routing models](docs/MODELS.md#network-and-blueprint-feasibility)
 
 During a run, products with matching facility geometry and transport connections can share a routed layout. Each product keeps its own recipes, item labels, throughput, and startup stock. Wuling can also reuse that geometry across areas when it fits their conduit outlets and Depot Bus. The regional optimizer compares the primary recipe plan and any routed resource alternatives.
 
@@ -183,7 +183,7 @@ The CP-SAT layout uses the **15×9** straight module. Row expansion can also rot
 
 A seed-only target uses a picker/planter pair and exports **30 seeds/minute** at steady state. Row expansion can rotate that pair as well.
 
-Each generated blueprint runs its final production facility at **100% utilization**. Upstream machines can run below capacity when they already supply enough material. The blueprint legend shows each machine’s planned utilization at the stated output.
+Each generated production blueprint is sized to run its final production facility at **100% utilization**. Upstream machines can run below capacity when they already supply enough material. The blueprint legend shows each machine’s planned utilization at the stated output. Regional optimization can schedule a factory below that design rate.
 
 ```sh
 ./build/bin/aic_planner --list-seed-loops data/valley_iv

@@ -76,7 +76,7 @@ Facility placement domains and available machine modes filter the eligible recip
 
 The protocol stash and depot unloader are explicit catalog infrastructure facilities. Their geometry and power come from the selected records; the unloader output is oriented toward the factory.
 
-Catalog paths are relative to the dataset directory. Resource entries may use upstream item IDs or compatibility names. Supply limits are items per minute; recipe times and fuel durations are seconds. `storage` is per-item capacity with the existing 48-hour horizon. Prices support three decimal places. Power uses integer game units; fuel durations are positive integer seconds with bounded common-denominator scaling. Fractional resource and production-time coefficients are conservatively rounded at a scale of one million.
+Catalog paths are relative to the dataset directory. Resource entries may use upstream item IDs or compatibility names. Supply limits are in items per minute. Recipe times and fuel durations are in seconds. Power uses integer game units, fuel durations are positive whole seconds, and prices support three decimal places. `storage` is per-item capacity over a 48-hour horizon. Wuling requires positive storage and an explicit `base_power`. [Regional integer scaling and rounding](MODELS.md#integer-scaling-and-rounding)
 
 Depot segments use inclusive endpoints on x=0, x=width, y=0, or y=height. Only one continuous segment per area edge is currently supported. Width and height are integer tiles. Movable factories that use static unloaders need a compatible Depot segment. Valley IV crop and seed loops can be placed without Depot frontage. Wuling uses fixed Depot Bus attachments for local unloading and loading.
 

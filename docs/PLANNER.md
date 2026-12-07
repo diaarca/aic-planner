@@ -24,7 +24,7 @@ flowchart LR
 
 [`src/app/cli.cpp`](../src/app/cli.cpp) handles options. [`src/app/main.cpp`](../src/app/main.cpp) loads the dataset, creates solver contexts, and assembles the portfolio. It passes a `Product` for each candidate alongside its `BlueprintLayout`, paired by `Product::layout_key()`. The product carries the price, output timing, material costs, and Depot demands. Multiple candidates for the same sale item can have different recipes, areas, or attachment sites. Regional storage and sale accounting aggregate by item.
 
-Valley IV builds a shared portfolio and docks eligible layouts to area edges during regional solving. Wuling checks recipe eligibility in each area because available feeds, climates, and Array configurations vary. The planner can reuse routed geometry when facility and stream topology match and it can bind the layout to compatible logistics in the destination area. It keeps each candidate's own recipes, item labels, and flow rates. A bounded recipe search can add variants with different material requirements.
+Valley IV builds a shared portfolio and docks eligible layouts to area edges during regional solving. Wuling checks recipe eligibility in each area because available feeds, climates, and Array configurations vary. The planner can reuse routed geometry when facility shapes and stream topology match and it can bind the layout to compatible logistics in the destination area. It keeps each candidate's own recipes, item labels, and flow rates. A bounded recipe search can route up to two alternative material plans per sale target and area.
 
 ## Blueprint generation files
 
@@ -53,7 +53,7 @@ Placement experiments belong in `placement/`. Compare algorithms with the same p
 | An expected price or product is missing | Use `--list-products` and check market and outpost configuration. |
 | A recipe chain fails to balance | `--validate` checks material feasibility and required Depot suppliers. Check missing recipes, supplies, or local mechanics. |
 | A plan balances but has no factory network | Check lane capacity and compatible ports against the recipe rates. |
-| A network has no routed layout | Isolate the target with `--product`, `--blueprints-only`, and `--log-level debug`. Inspect port approaches, route conflicts, footprint limits, and power coverage. |
+| A network has no routed layout | Isolate the target with `--product`, `--blueprints-only`, and `--log-level debug`. Inspect port approaches, route conflicts, footprint limits, and power coverage. `--placement-seconds` tunes the placement search. A run can invoke several passes across variants or areas. |
 | A valid layout is omitted from the regional plan | Check area eligibility, overlap, shared supply, installed power, storage, and the reported objective bound. |
 | A rendered layout fails to export | Check the exporter diagnostics for unsupported IDs, pipe routes, fixed positions, or the ground-only belt search. |
 
