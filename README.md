@@ -118,7 +118,7 @@ Valley IV defaults to row expansion. Wuling defaults to grouped CP-SAT and also 
 - `--blueprint-algorithm cp-sat` uses general CP-SAT placement. `--blueprint-algorithm cp-sat-grouped` also tries grouping facilities by dependency level before general placement.
 - `--blueprint-algorithm greedy` tries a bounded series of fast grid placements using port distance, footprint, and clearance. It supports area-local Depot Bus attachments and conduits. Embedded crop modules and Array projectors use CP-SAT placement. Routing and power coverage are checked for every accepted blueprint.
 - `--depot-plants` selects standalone crop supply explicitly. `--embedded-plants` puts plant loops inside the factories that consume them.
-- `--depot-components` splits Wuling production into Depot-linked factories for solid intermediates. Each routed component can serve multiple chains, and the regional solver chooses its bus position and number of copies. [Wuling component factories](docs/WULING.md#depot-component-factories)
+- `--depot-components` splits Wuling production into Depot-linked factories for solid intermediates. Each routed component can serve multiple chains, and the regional solver chooses its bus position and number of copies. [Wuling component factories](docs/MODELS.md#depot-supply)
 
 For area-anchored networks with up to 12 material streams, both CP-SAT modes first try a short search that minimizes facility bounds and Manhattan distances between ports. The search relaxes uniform spacing and grouped orientations. The planner accepts a candidate after routing and power checks and continues with the regular search if the attempt runs out of time or fails those checks. The profiler reports this search as `CP-SAT compact probe`.
 
@@ -170,7 +170,7 @@ Inspect every imported regional sale price without running placement:
 
 - `data/test` is a fixed, self-contained regression fixture for SC Valley Battery and Ferrium Part production.
 - `data/valley_iv` uses every imported permanent sale product for Valley IV (14 in the checked-in snapshot), with prices and fuel specifications loaded from the shared catalog. Outposts default to maximum permanent unlocks. Area capacities and resource budgets are inherited project settings; infrastructure counts are not populated.
-- `data/wuling` includes the expanded Wuling City Core and four Sub-PAC reference layouts, with regional supply budgets. See the [Wuling setup guide](docs/WULING.md) for the source data and how to adapt it to your save.
+- `data/wuling` includes the expanded Wuling City Core and four Sub-PAC reference layouts, with regional supply budgets. See the [Wuling reference dataset](docs/DATA.md#wuling-reference-dataset) for the source data and how to adapt it to your save.
 - `region.json` stores external supplies, base power, inventory capacity, catalog location, and market region ID. `areas.json` stores building areas and depot segments. Catalog-backed markets derive targets, prices, and fuel data automatically. Self-contained test fixtures retain `products.json`, `fuels.json`, and `facilities.json`.
 
 The default Valley IV configuration is tested against all 14 sale targets and their required standalone crop loops. Per-machine flow allocation checks transport capacity and physical ports. Wuling adds area-local extraction, liquid and gas pipelines, co-product treatment, and recipes that require a supplied gaseous environment.
@@ -203,7 +203,7 @@ With depot plant supply, the regional solver places enough standalone loops to c
 
 One HC Valley Battery factory needs 50 Sandleaf/min to produce six batteries per minute, so it requires two 30/min Sandleaf loops. `--blueprints-only` generates both blueprint types and reports the consumer's input rate. `--export-enkad` includes the crop-loop files and configures the plants on the consuming unloaders.
 
-Material-balance optimization, facility rounding, placement, and routing generate candidate factory designs. A regional `OPTIMAL` result is scoped to those candidates. Regional optimization defaults to 30 seconds. It reports `FEASIBLE` when it has a plan but has yet to prove optimality, and `UNKNOWN` when search stops without a plan or proof of infeasibility. Increase the search budget with `--solve-seconds 120`. Areas with only fixed-site candidates solve directly over those sites. See the [model and architecture overview](MODEL.md) for the solver stages and how to diagnose failures.
+Material-balance optimization, facility rounding, placement, and routing generate candidate factory designs. A regional `OPTIMAL` result is scoped to those candidates. Regional optimization defaults to 30 seconds. It reports `FEASIBLE` when it has a plan but has yet to prove optimality, and `UNKNOWN` when search stops without a plan or proof of infeasibility. Increase the search budget with `--solve-seconds 120`. Areas with only fixed-site candidates solve directly over those sites. See the [planner architecture](docs/PLANNER.md) and [mathematical models](docs/MODELS.md) for the solver stages and how to diagnose failures.
 
 ## Contributing and license
 

@@ -54,7 +54,7 @@ Compaction can collapse rows or columns across straight belts while preserving r
 
 ## Wuling candidate generation
 
-Wuling balances candidates per area using local extraction, climate and Array settings, and Depot Bus geometry. It can reuse a routed layout when the network geometry and transport topology match and an area translation preserves the required attachments. Each candidate retains its own recipe and material rates. Bounded recipe exclusions can produce up to two additional routed variants per target and area when their external inputs, throughput, or coproducts differ. Internal intermediates such as Hetonite can use the shared Depot, in which case the planner also generates eligible supplier factories. See [Wuling setup](docs/WULING.md).
+Wuling balances candidates per area using local extraction, climate and Array settings, and Depot Bus geometry. It can reuse a routed layout when the network geometry and transport topology match and an area translation preserves the required attachments. Each candidate retains its own recipe and material rates. Bounded recipe exclusions can produce up to two additional routed variants per target and area when their external inputs, throughput, or coproducts differ. Internal intermediates such as Hetonite can use the shared Depot, in which case the planner also generates eligible supplier factories. See [Wuling configuration](docs/DATA.md#wuling-reference-dataset).
 
 ## Diagnose an incomplete portfolio
 

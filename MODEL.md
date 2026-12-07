@@ -27,4 +27,4 @@ The selectable approaches live together in [blueprint placement](src/blueprint/p
 
 - [Blueprint generation model](NEW_BLUEPRINT_MODEL.md) covers material balance, stream allocation, placement, routing, and power coverage.
 - [Regional optimization model](NEW_MASTER_MODEL.md) covers the objective, shared budgets, Depot balances, and spatial packing.
-- [Data maintenance](docs/DATA.md) covers imports, market filtering, and reproducible fixtures. [Wuling setup](docs/WULING.md) documents the area geometry and local feeds needed for that region.
+- [Data maintenance](docs/DATA.md) covers imports, market filtering, and reproducible fixtures. [Wuling configuration](docs/DATA.md#wuling-reference-dataset) documents the area geometry and local feeds needed for that region.
