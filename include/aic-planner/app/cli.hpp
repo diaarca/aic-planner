@@ -34,13 +34,15 @@ struct CliOptions
     bool show_blueprints = false;
     bool blueprints_only = false;
     bool profile = false;
-    bool depot_components = false;
+    std::optional<bool> depot_components;
     std::optional<bool> depot_plants;
     double solve_seconds = 30.0;
     double placement_seconds = 2.0;
     double compact_seconds = 0.0;
     std::optional<std::pair<int, int>> blueprint_size;
     std::optional<BlueprintAlgorithm> blueprint_algorithm;
+    std::optional<CompactionAlgorithm> compaction_algorithm;
+    std::optional<RoutingAlgorithm> routing_algorithm;
     LogLevel verbosity = LogLevel::Info;
 };
 CliOptions parse_cli(int argc, const char *const argv[]);

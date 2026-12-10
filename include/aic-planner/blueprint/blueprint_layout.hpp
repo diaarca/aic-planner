@@ -58,7 +58,7 @@ struct ClimateRectangle
 struct BlueprintSite
 {
     std::pair<int, int> origin;
-    bool half_turn;
+    int rotation;
 };
 
 struct BlueprintLayout
@@ -92,7 +92,7 @@ struct BlueprintLayout
     bool overlaps_depot_bus(const std::vector<DepotBusPiece> &bus,
                             std::pair<int, int> origin) const;
     std::pair<int, int> normalize();
-    void rotate_half_turn();
+    void rotate(int rotation);
     void bind_to_area(const Area &area, std::pair<int, int> origin);
     void print() const;
 };

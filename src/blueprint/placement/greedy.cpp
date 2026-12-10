@@ -1,4 +1,3 @@
-#include "aic-planner/blueprint/blueprint_compactor.hpp"
 #include "aic-planner/blueprint/blueprint_solver.hpp"
 #include "aic-planner/blueprint/conveyor_router.hpp"
 #include "aic-planner/blueprint/power_coverage.hpp"
@@ -106,11 +105,27 @@ int tie_breaker(int x, int y, int rotation, int id, int attempt)
 } // namespace
 
 bool BlueprintSolver::solve_greedy(const PlacementProblem &problem, const FactoryNetwork &network,
-                                   BlueprintLayout &layout)
+                                   RoutedPlacement &result)
 {
-    StageTimer placement_timer(options_.profile, ProfileStage::BlueprintPlacementGreedy);
+    const auto now = Clock::now();
+    const std::chrono::duration<double> budget(options_.placement_seconds);
+    const auto deadline = budget < Clock::time_point::max() - now
+                              ? now + std::chrono::duration_cast<Clock::duration>(budget)
+                              : Clock::time_point::max();
+    return search_greedy(problem, network, result, deadline, false);
+}
+
+bool BlueprintSolver::search_greedy(const PlacementProblem &problem, const FactoryNetwork &network,
+                                    RoutedPlacement &result, Clock::time_point deadline,
+                                    bool repairing)
+{
+    const auto stage = repairing ? ProfileStage::BlueprintCompactionDestroyRepair
+                                 : ProfileStage::BlueprintPlacementGreedy;
+    const auto routing_stage = repairing ? ProfileStage::BlueprintCompactionDestroyRepairRouting
+                                         : ProfileStage::BlueprintRouting;
+    StageTimer placement_timer(options_.profile, stage);
     const auto &entities = network.entities;
-    const auto &streams = network.streams;
+    const auto streams = repairing ? result.streams : network.streams;
     const auto *area = problem.plan.area;
     const auto name = area ? area->name + "/" + problem.name : problem.name;
     if (std::any_of(entities.begin(), entities.end(),
@@ -119,12 +134,28 @@ bool BlueprintSolver::solve_greedy(const PlacementProblem &problem, const Factor
         std::any_of(streams.begin(), streams.end(),
                     [](const auto &stream) { return !stream.fixed_path.empty(); }))
     {
-        log(LogLevel::Debug, name, ": greedy placement requires independent facility poses");
+        log(LogLevel::Debug, name,
+            repairing ? ": keeping the routed crop module or Array geometry"
+                      : ": greedy placement requires independent facility poses");
         placement_timer.stop();
-        return solve_cp_sat(problem, network, layout);
+        return repairing || solve_cp_sat(problem, network, result);
     }
 
-    const int width = problem.grid_w, height = problem.grid_h;
+    const auto incumbent_pose = [&](int id) -> Pose
+    {
+        const auto &placed = result.layout.entities[id];
+        return {placed.x + result.origin.first, placed.y + result.origin.second,
+                (placed.rotation - entities[id].base_rotation + 360) % 360 / 90};
+    };
+    const int width = problem.grid_w;
+    int height = problem.grid_h;
+    if (repairing && !area && network.total_unloaders)
+    {
+        const auto first = std::find_if(entities.begin(), entities.end(),
+                                        [](const auto &entity) { return entity.is_unloader; });
+        const auto &placed = result.layout.entities[first->id];
+        height = placed.y + result.origin.second + placed.height;
+    }
     const Rectangle grid{0, 0, width, height};
     const auto index = [width](int x, int y) { return y * width + x; };
     std::vector<Tile> obstacles(width * height);
@@ -172,6 +203,8 @@ bool BlueprintSolver::solve_greedy(const PlacementProblem &problem, const Factor
                 return false;
             choice.allowed_poses = unloader_slots;
         }
+        else if (entity.is_unloader && repairing)
+            choice.allowed_poses.push_back(incumbent_pose(entity.id));
         else if (entity.is_unloader)
             choice.allowed_poses.emplace_back(network.unloader_width * unloader_index++, height - 1,
                                               0);
@@ -217,26 +250,88 @@ bool BlueprintSolver::solve_greedy(const PlacementProblem &problem, const Factor
         {12, 0, 2},
         {6, 1, 4},
     }};
-    const auto duration = [](double seconds)
-    { return std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(seconds)); };
-    auto deadline = Clock::now() + duration(options_.placement_seconds);
-    const int attempts = options_.max_attempts;
+    std::vector<int> movable;
+    for (size_t id = 0; id < choices.size(); ++id)
+        if (!choices[id].fixed)
+            movable.push_back(static_cast<int>(id));
     std::set<std::vector<std::optional<Pose>>> seen;
-    std::optional<BlueprintLayout> best;
-    int routed_attempts = 0;
-    int last_attempt = attempts - 1;
+    const auto rank = [](const BlueprintLayout &layout) {
+        return std::pair{int64_t{layout.bounding_width} * layout.bounding_height,
+                         layout.belt_tiles()};
+    };
+    int routed_attempts = 0, improvements = 0;
     placement_timer.stop();
-    for (int attempt = 0; attempt <= last_attempt && Clock::now() < deadline; ++attempt)
+    for (int attempt = 0; attempt < options_.max_attempts && Clock::now() < deadline; ++attempt)
     {
-        StageTimer search_timer(options_.profile, ProfileStage::BlueprintPlacementGreedy);
+        StageTimer search_timer(options_.profile, stage);
         const auto weight = weights[attempt % weights.size()];
+        const auto area_limit = repairing ? rank(result.layout).first : int64_t{width} * height;
         auto tiles = obstacles;
         std::vector<std::optional<Pose>> poses(entities.size());
         std::vector<std::optional<Rectangle>> footprints(entities.size());
         std::vector<std::optional<PlacedPort>> endpoints(streams.size());
         std::optional<Rectangle> bounds;
+        const auto place = [&](int id, const Pose &pose)
+        {
+            poses[id] = pose;
+            const auto [x, y, rotation] = pose;
+            const auto &orientation = choices[id].orientations[rotation];
+            const Rectangle body{x, y, orientation.width, orientation.height};
+            footprints[id] = body;
+            bounds = bounds ? bounds->merged(body) : body;
+            for (int row = y; row < body.top(); ++row)
+                for (int col = x; col < body.right(); ++col)
+                    tiles[index(col, row)].occupied = true;
+            for (const auto &access : orientation.approaches)
+            {
+                auto port = access.port;
+                port.x += x;
+                port.y += y;
+                tiles[index(port.x + port.fx, port.y + port.fy)].stream = access.stream;
+                endpoints[access.stream] = port;
+            }
+        };
 
-        for (size_t step = 0; step < entities.size() && Clock::now() < deadline; ++step)
+        auto search_box = grid;
+        size_t remaining = entities.size();
+        if (repairing)
+        {
+            const auto neighborhood =
+                destroy_neighborhood(result, movable, entities.size(), attempt);
+            const auto &removed = neighborhood.facilities;
+            if (removed.empty())
+                break;
+            std::optional<Rectangle> incumbent_bounds;
+            for (const auto &entity : entities)
+            {
+                const auto pose = incumbent_pose(entity.id);
+                const auto [x, y, rotation] = pose;
+                const auto &orientation = choices[entity.id].orientations[rotation];
+                const Rectangle body{x, y, orientation.width, orientation.height};
+                incumbent_bounds = incumbent_bounds ? incumbent_bounds->merged(body) : body;
+                if (std::find(removed.begin(), removed.end(), entity.id) == removed.end())
+                {
+                    place(entity.id, pose);
+                    --remaining;
+                }
+            }
+            constexpr int margin = 3;
+            search_box = incumbent_bounds->expanded(margin, margin);
+            if (neighborhood.trimmed_side >= 0)
+            {
+                const int reduction = margin + neighborhood.trim_depth;
+                if (neighborhood.trimmed_side < 2)
+                    search_box.width -= reduction;
+                else
+                    search_box.height -= reduction;
+                if (neighborhood.trimmed_side == 0)
+                    search_box.x += reduction;
+                if (neighborhood.trimmed_side == 2)
+                    search_box.y += reduction;
+            }
+        }
+
+        for (; remaining > 0 && Clock::now() < deadline; --remaining)
         {
             auto priority = [&](int id)
             {
@@ -263,7 +358,7 @@ bool BlueprintSolver::solve_greedy(const PlacementProblem &problem, const Factor
             {
                 const auto &orientation = choice.orientations[rotation];
                 const Rectangle body{x, y, orientation.width, orientation.height};
-                if (!grid.contains(body))
+                if (!grid.contains(body) || !search_box.contains(body))
                     return;
                 const auto span = bounds ? bounds->merged(body) : body;
                 if (options_.blueprint_size && (span.width > options_.blueprint_size->first ||
@@ -271,6 +366,19 @@ bool BlueprintSolver::solve_greedy(const PlacementProblem &problem, const Factor
                     return;
 
                 int distance = 0;
+                const auto docks = [&](const Access &access)
+                {
+                    const auto &port = access.port;
+                    const auto &other = endpoints[access.stream];
+                    if (!other || x + port.x + port.fx != other->x ||
+                        y + port.y + port.fy != other->y || x + port.x != other->x + other->fx ||
+                        y + port.y != other->y + other->fy)
+                        return false;
+                    const auto &stream = streams[access.stream];
+                    return allows_adjacent_pipe_connection(stream.phase,
+                                                           entities[stream.src_entity].type,
+                                                           entities[stream.dst_entity].type);
+                };
                 for (const auto &access : orientation.approaches)
                 {
                     const auto &port = access.port;
@@ -278,6 +386,8 @@ bool BlueprintSolver::solve_greedy(const PlacementProblem &problem, const Factor
                     if (!grid.contains({ax, ay, 1, 1}))
                         return;
                     const auto &tile = tiles[index(ax, ay)];
+                    if (docks(access))
+                        continue;
                     if (tile.occupied || (tile.bus && port.type == TransportMedium::Solid) ||
                         (tile.stream >= 0 && tile.stream != access.stream))
                         return;
@@ -293,8 +403,7 @@ bool BlueprintSolver::solve_greedy(const PlacementProblem &problem, const Factor
                 }
                 const int perimeter = span.width + span.height;
                 const int footprint = span.width * span.height;
-                if (best && problem.anchored &&
-                    footprint > best->bounding_width * best->bounding_height)
+                if (footprint > area_limit)
                     return;
                 const int score =
                     8 * (weight.wire * distance + weight.footprint * (perimeter + footprint / 8) +
@@ -307,7 +416,17 @@ bool BlueprintSolver::solve_greedy(const PlacementProblem &problem, const Factor
                     for (int col = x; col < body.right(); ++col)
                     {
                         const auto &tile = tiles[index(col, row)];
-                        if (tile.occupied || tile.bus || tile.stream >= 0)
+                        if (tile.occupied || tile.bus ||
+                            (tile.stream >= 0 && std::none_of(orientation.approaches.begin(),
+                                                              orientation.approaches.end(),
+                                                              [&](const Access &access)
+                                                              {
+                                                                  return access.stream ==
+                                                                             tile.stream &&
+                                                                         x + access.port.x == col &&
+                                                                         y + access.port.y == row &&
+                                                                         docks(access);
+                                                              })))
                             return;
                     }
                 for (const auto &target : climates)
@@ -355,11 +474,15 @@ bool BlueprintSolver::solve_greedy(const PlacementProblem &problem, const Factor
                         rotation != entities[next].array_field->belt_rotation / 90)
                         continue;
                     evaluate(center_x, center_y, rotation);
-                    for (int y = 0; y + choice.orientations[rotation].height <= height; ++y)
+                    const int top = std::min(height, search_box.top());
+                    const int right = std::min(width, search_box.right());
+                    for (int y = std::max(0, search_box.y);
+                         y + choice.orientations[rotation].height <= top; ++y)
                     {
                         if (Clock::now() >= deadline)
                             break;
-                        for (int x = 0; x + choice.orientations[rotation].width <= width; ++x)
+                        for (int x = std::max(0, search_box.x);
+                             x + choice.orientations[rotation].width <= right; ++x)
                             evaluate(x, y, rotation);
                     }
                 }
@@ -370,23 +493,7 @@ bool BlueprintSolver::solve_greedy(const PlacementProblem &problem, const Factor
 
             if (!selected)
                 break;
-            poses[next] = selected;
-            const auto [x, y, rotation] = *selected;
-            const auto &orientation = choice.orientations[rotation];
-            const Rectangle body{x, y, orientation.width, orientation.height};
-            footprints[next] = body;
-            bounds = bounds ? bounds->merged(body) : body;
-            for (int row = y; row < body.top(); ++row)
-                for (int col = x; col < body.right(); ++col)
-                    tiles[index(col, row)].occupied = true;
-            for (const auto &access : orientation.approaches)
-            {
-                auto port = access.port;
-                port.x += x;
-                port.y += y;
-                tiles[index(port.x + port.fx, port.y + port.fy)].stream = access.stream;
-                endpoints[access.stream] = port;
-            }
+            place(next, *selected);
         }
         if (std::any_of(poses.begin(), poses.end(), [](const auto &pose) { return !pose; }) ||
             !seen.insert(poses).second)
@@ -410,14 +517,16 @@ bool BlueprintSolver::solve_greedy(const PlacementProblem &problem, const Factor
         layout_timer.stop();
         ++routed_attempts;
         auto routed_streams = streams;
-        const auto route_deadline = std::min(deadline, Clock::now() + duration(0.10));
+        const auto route_deadline =
+            std::min(deadline, Clock::now() + std::chrono::milliseconds(100));
         const auto routing =
-            measure_stage(options_.profile, ProfileStage::BlueprintRouting,
+            measure_stage(options_.profile, routing_stage,
                           [&]
                           {
                               return route_conveyors(candidate, routed_streams, width, height,
                                                      route_deadline, options_.allow_overpasses,
-                                                     area && area->allow_pipe_over_belt);
+                                                     area && area->allow_pipe_over_belt, {},
+                                                     {options_.routing, options_.profile});
                           });
         if (!routing.feasible)
             continue;
@@ -453,33 +562,29 @@ bool BlueprintSolver::solve_greedy(const PlacementProblem &problem, const Factor
             candidate.area_origin = origin;
         }
         normalization_timer.stop();
-        if (!problem.anchored)
-            compact_routed_blueprint(candidate, routed_streams, {}, Clock::time_point::min(),
-                                     options_.profile);
-        const auto rank = [](const BlueprintLayout &b) {
-            return std::pair{b.bounding_width * b.bounding_height, b.belt_tiles()};
-        };
-        if (!best)
+        if (!repairing)
         {
-            if (options_.compact_seconds > 0)
-                deadline = Clock::now() + duration(options_.compact_seconds);
-            else
-            {
-                deadline = std::min(deadline, Clock::now() + duration(0.10));
-                last_attempt = std::min(last_attempt, attempt + 5);
-            }
+            result = {std::move(candidate), std::move(routed_streams), {}, origin};
+            log(LogLevel::Debug, name, ": greedy placement routed ", routed_attempts,
+                " candidate(s)");
+            return true;
         }
-        if (!best || rank(candidate) < rank(*best))
-            best = std::move(candidate);
+        if (rank(candidate) < rank(result.layout))
+        {
+            result = {std::move(candidate), std::move(routed_streams), {}, origin};
+            ++improvements;
+        }
     }
-    log(LogLevel::Debug, name, ": greedy placement routed ", routed_attempts, " candidate(s)");
-    if (!best)
+    if (repairing)
     {
-        status_ = BlueprintStatus::RoutingExhausted;
-        return false;
+        log(LogLevel::Debug, name, ": destroy-repair routed ", routed_attempts,
+            " neighborhood(s) with ", improvements, " accepted improvements");
+        return true;
     }
-    layout = std::move(*best);
-    return true;
+    status_ = BlueprintStatus::RoutingExhausted;
+    log(LogLevel::Debug, name, ": greedy placement tried ", routed_attempts,
+        " candidate(s) without a feasible route");
+    return false;
 }
 
 } // namespace aic

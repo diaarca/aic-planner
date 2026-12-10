@@ -22,7 +22,11 @@ enum class ProfileStage
     BlueprintRouting,
     BlueprintPowerCoverage,
     BlueprintCompaction,
+    BlueprintCompactionDestroyRepair,
+    BlueprintCompactionConstraintGraph,
     BlueprintCompactionRouting,
+    BlueprintCompactionDestroyRepairRouting,
+    BlueprintCompactionConstraintGraphRouting,
     BlueprintLayout,
     BlueprintCache,
     Regional,
@@ -35,6 +39,8 @@ struct PlannerProfile
     std::array<std::optional<Clock::duration>, static_cast<std::size_t>(ProfileStage::Count)>
         times{};
     Clock::time_point started = Clock::now();
+    std::size_t hybrid_calls = 0, cut_rejections = 0, pattern_routes = 0;
+    std::size_t joint_repairs = 0, joint_successes = 0;
 
     std::optional<Clock::duration> &operator[](ProfileStage stage)
     {

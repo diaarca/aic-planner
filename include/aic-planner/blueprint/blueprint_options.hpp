@@ -16,6 +16,20 @@ enum class BlueprintAlgorithm
     Greedy
 };
 
+enum class CompactionAlgorithm
+{
+    LineDeletion,
+    DestroyRepair,
+    ConstraintGraph,
+    None
+};
+
+enum class RoutingAlgorithm
+{
+    Pathfinder,
+    Hybrid
+};
+
 struct BlueprintOptions
 {
     double placement_seconds = 2.0;
@@ -31,5 +45,7 @@ struct BlueprintOptions
     bool show_recipe_graph = false;
     bool show_production_network = false;
     PlannerProfile *profile = nullptr;
+    CompactionAlgorithm compaction = CompactionAlgorithm::LineDeletion;
+    RoutingAlgorithm routing = RoutingAlgorithm::Pathfinder;
 };
 } // namespace aic

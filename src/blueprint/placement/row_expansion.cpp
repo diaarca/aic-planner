@@ -1,5 +1,4 @@
 #include "aic-planner/blueprint/blueprint_solver.hpp"
-#include "aic-planner/blueprint/blueprint_compactor.hpp"
 #include "aic-planner/blueprint/plant_module.hpp"
 #include "aic-planner/blueprint/power_coverage.hpp"
 #include "aic-planner/blueprint/conveyor_router.hpp"
@@ -426,7 +425,7 @@ std::vector<PortChange> nearby_ports(const BlueprintLayout &layout, const Factor
 } // namespace
 
 bool BlueprintSolver::solve_row_expansion(const PlacementProblem &problem, FactoryNetwork network,
-                                          BlueprintLayout &layout)
+                                          RoutedPlacement &result)
 {
     if (options_.placement_seconds == 0)
     {
@@ -497,13 +496,6 @@ bool BlueprintSolver::solve_row_expansion(const PlacementProblem &problem, Facto
                                      {4, 1, 2, RowAlignment::Left},
                                      {5, 1, 2},
                                      {5, 2, 1, RowAlignment::CropsAtEdge}};
-    BlueprintLayout best;
-    auto score = [](const BlueprintLayout &candidate)
-    {
-        return std::make_tuple(candidate.bounding_width,
-                               int64_t{candidate.bounding_width} * candidate.bounding_height,
-                               candidate.belt_tiles());
-    };
     std::map<std::string, int> counts;
     std::vector<int> instance_indices;
     for (const auto &entity : network.entities)
@@ -551,7 +543,7 @@ bool BlueprintSolver::solve_row_expansion(const PlacementProblem &problem, Facto
             if (height > problem.grid_h)
                 continue;
 
-            BlueprintLayout candidate = layout;
+            BlueprintLayout candidate;
             candidate.entities.resize(network.entities.size());
             std::vector<int> shelf_of(network.entities.size());
             int top = height;
@@ -597,7 +589,8 @@ bool BlueprintSolver::solve_row_expansion(const PlacementProblem &problem, Facto
             {
                 const StageTimer timer(options_.profile, ProfileStage::BlueprintRouting);
                 return route_conveyors(candidate, streams, width, height, routing_deadline,
-                                       options_.allow_overpasses);
+                                       options_.allow_overpasses, false, {},
+                                       {options_.routing, options_.profile});
             };
             const auto routing = route();
             auto check_power = [&]
@@ -654,39 +647,22 @@ bool BlueprintSolver::solve_row_expansion(const PlacementProblem &problem, Facto
                 continue;
             }
 
-            {
-                const StageTimer timer(options_.profile, ProfileStage::BlueprintLayout);
-                candidate.product_name = problem.name;
-                candidate.depot_length = frontage;
-                if (problem.standalone_plant)
-                    candidate.normalize();
-            }
-            if (!problem.standalone_plant)
-                compact_routed_blueprint(candidate, streams, {}, Clock::time_point::min(),
-                                         options_.profile);
-
-            if (!best.is_conveyor_feasible)
-            {
-                deadline = until(options_.compact_seconds);
-                log(LogLevel::Debug, problem.name, ": row expansion routed attempt ", attempts,
-                    " in ", width, " x ", height);
-            }
-            if (!best.is_conveyor_feasible || score(candidate) < score(best))
-                best = std::move(candidate);
-            if (options_.compact_seconds == 0 || problem.standalone_plant)
-                break;
+            const StageTimer timer(options_.profile, ProfileStage::BlueprintLayout);
+            candidate.product_name = problem.name;
+            candidate.depot_length = frontage;
+            result.origin = candidate.normalize();
+            result.layout = std::move(candidate);
+            result.streams = std::move(streams);
+            log(LogLevel::Debug, problem.name, ": row expansion routed attempt ", attempts,
+                " in ", width, " x ", height);
+            return true;
         }
-        if (Clock::now() >= deadline || width == problem.grid_w || best.is_conveyor_feasible)
+        if (Clock::now() >= deadline || width == problem.grid_w)
             break;
         // Nearby widths matter most for fitting copies along the depot. Sample wider
         // boxes more coarsely so hard instances still reach larger placements.
         const int stride = width - min_width < 6 ? 1 : (width - min_width) / 2;
         width = std::min(problem.grid_w, width + stride);
-    }
-    if (best.is_conveyor_feasible)
-    {
-        layout = std::move(best);
-        return true;
     }
     status_ =
         Clock::now() >= deadline ? BlueprintStatus::Timeout : BlueprintStatus::RoutingExhausted;

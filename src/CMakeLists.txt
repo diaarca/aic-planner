@@ -1,9 +1,13 @@
 set(PLANNER_LIB_SOURCES
     app/cli.cpp
-    blueprint/blueprint_compactor.cpp
     blueprint/blueprint_layout.cpp
     blueprint/blueprint_solver.cpp
-    blueprint/conveyor_router.cpp
+    blueprint/compaction/destroy_repair.cpp
+    blueprint/compaction/line_deletion.cpp
+    blueprint/compaction/constraint_graph.cpp
+    blueprint/routing/pathfinder.cpp
+    blueprint/routing/pattern_routes.cpp
+    blueprint/routing/joint_repair.cpp
     blueprint/placement/cp_sat.cpp
     blueprint/placement/greedy.cpp
     blueprint/placement/row_expansion.cpp

@@ -126,16 +126,18 @@ bool BlueprintLayout::overlaps_depot_bus(const std::vector<DepotBusPiece> &bus,
     return false;
 }
 
-void BlueprintLayout::rotate_half_turn()
+void BlueprintLayout::rotate(int rotation)
 {
+    if (rotation == 0)
+        return;
     const auto turn = [&](std::pair<int, int> cell)
-    { return rotate_cell(cell.first, cell.second, bounding_width, bounding_height, 180); };
+    { return rotate_cell(cell.first, cell.second, bounding_width, bounding_height, rotation); };
 
     for (auto &entity : entities)
-        entity = rotate_entity(entity, bounding_width, bounding_height, 180);
+        entity = rotate_entity(entity, bounding_width, bounding_height, rotation);
     decltype(conveyor_cells) rotated_cells;
     for (const auto &[cell, mask] : conveyor_cells)
-        rotated_cells.emplace(turn(cell), rotate_conveyor_mask(mask, 180));
+        rotated_cells.emplace(turn(cell), rotate_conveyor_mask(mask, rotation));
     conveyor_cells = std::move(rotated_cells);
     decltype(conveyor_items) rotated_items;
     for (const auto &[cell, item] : conveyor_items)
@@ -152,11 +154,16 @@ void BlueprintLayout::rotate_half_turn()
     for (auto *rectangles : {&needed_climates, &emitted_climates})
         for (auto &rectangle : *rectangles)
         {
-            const auto corner = turn({rectangle.x - area_origin.first + rectangle.width - 1,
-                                      rectangle.y - area_origin.second + rectangle.height - 1});
-            rectangle.x = area_origin.first + corner.first;
-            rectangle.y = area_origin.second + corner.second;
+            const int x = rectangle.x - area_origin.first, y = rectangle.y - area_origin.second;
+            const auto [x1, y1] = turn({x, y});
+            const auto [x2, y2] = turn({x + rectangle.width - 1, y + rectangle.height - 1});
+            rectangle.x = area_origin.first + std::min(x1, x2);
+            rectangle.y = area_origin.second + std::min(y1, y2);
+            if (rotation % 180)
+                std::swap(rectangle.width, rectangle.height);
         }
+    if (rotation % 180)
+        std::swap(bounding_width, bounding_height);
     depot_bus.clear();
     blocked_tiles.clear();
     alternate_sites.clear();
