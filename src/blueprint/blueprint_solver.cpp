@@ -1,10 +1,12 @@
 #include "aic-planner/blueprint/blueprint_solver.hpp"
+#include "aic-planner/blueprint/blueprint_compactor.hpp"
 #include "aic-planner/blueprint/plant_module.hpp"
 #include "aic-planner/logging.hpp"
 #include "aic-planner/production/production_network.hpp"
 #include "aic-planner/profiling.hpp"
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <iostream>
 #include <nlohmann/json.hpp>
 #include <optional>
@@ -22,6 +24,27 @@ struct LayoutSignature
     std::string key;
     std::vector<int> entity_order, stream_order;
 };
+
+std::string network_key(const ProductionPlan &plan, const std::string &target,
+                        const Facility &output, const Facility &unloader)
+{
+    using nlohmann::json;
+    // The catalog objects outlive the per-run cache and distinguish exact recipe definitions.
+    const auto identity = [](const auto *entry) { return reinterpret_cast<std::uintptr_t>(entry); };
+    auto steps = json::array();
+    for (const auto &step : plan.steps)
+        steps.push_back({identity(step.facility), identity(step.recipe), step.cycles_per_second,
+                         step.instances, step.seed_loop, step.loop_role});
+    auto disposal = json::array();
+    for (const auto &[item, sink] : plan.disposal)
+        disposal.push_back({item, identity(sink.first), sink.second});
+    return json::array({target, plan.target_rate, identity(&output), identity(&unloader),
+                        identity(plan.movable_conduit_outlet), identity(plan.coproduct_loader),
+                        identity(plan.pipe_splitter), identity(plan.pipe_converger),
+                        identity(plan.pipe_valve), plan.phases, plan.external_rates,
+                        plan.coproduct_rates, plan.compact_pipe_distribution, steps, disposal})
+        .dump();
+}
 
 LayoutSignature layout_signature(const FactoryNetwork &network, const ProductionPlan &plan,
                                  int grid_width, int grid_height, bool complex,
@@ -268,8 +291,14 @@ BlueprintSolver::BlueprintSolver(const std::vector<Facility> &facilities,
                                  const BlueprintSolver *share_cache_with)
     : graph_(facilities, minerals, options.automatic_recipes, options.local_area, options.profile),
       options_(options), areas_(areas),
-      routed_layouts_(share_cache_with ? share_cache_with->routed_layouts_
-                                      : std::make_shared<LayoutCache>())
+      routed_layouts_(share_cache_with && share_cache_with->options_.algorithm == options.algorithm &&
+                              share_cache_with->options_.routing == options.routing &&
+                              share_cache_with->options_.compaction == options.compaction &&
+                              share_cache_with->options_.compact_seconds == options.compact_seconds
+                          ? share_cache_with->routed_layouts_
+                          : std::make_shared<LayoutCache>()),
+      allocated_networks_(share_cache_with ? share_cache_with->allocated_networks_
+                                           : std::make_shared<std::map<std::string, FactoryNetwork>>())
 {
     if (!std::isfinite(options.placement_seconds) || options.placement_seconds < 0 ||
         !std::isfinite(options.compact_seconds) || options.compact_seconds < 0 ||
@@ -550,11 +579,26 @@ bool BlueprintSolver::solve_plan(Product &product, BlueprintLayout &layout,
           plan.phases.at(product.name) == MaterialPhase::Solid) ||
          (product.internal_supply_only && !plan.area->depot_bus.empty()));
     StageTimer network_timer(options_.profile, ProfileStage::ProductionNetwork);
-    auto network = build_factory_network(
-        plan, product.name,
+    const auto &output =
         graph_.facility(delivery ? delivery->facility
-                                 : (use_depot_loader ? "loader_1" : "protocol_stash")),
-        graph_.facility("unloader"), delivery);
+                                 : (use_depot_loader ? "loader_1" : "protocol_stash"));
+    const auto &unloader = graph_.facility("unloader");
+    const bool reusable_network =
+        plan.area && plan.movable_conduit_outlet && !delivery && !plan.disperser && !plan.projector;
+    auto network = [&]
+    {
+        if (!reusable_network)
+            return build_factory_network(plan, product.name, output, unloader, delivery);
+        auto key = network_key(plan, product.name, output, unloader);
+        if (const auto found = allocated_networks_->find(key); found != allocated_networks_->end())
+        {
+            log(LogLevel::Debug, product.layout_key(), ": reusing allocated production network");
+            return found->second;
+        }
+        auto allocated = build_factory_network(plan, product.name, output, unloader);
+        allocated_networks_->emplace(std::move(key), allocated);
+        return allocated;
+    }();
     if (!options_.depot_components && plan.compact_pipe_distribution &&
         plan.coproduct_rates.empty() && plan.area &&
         !plan.area->depot_bus.empty() && network.streams.size() >= 40 &&
@@ -612,6 +656,16 @@ bool BlueprintSolver::solve_plan(Product &product, BlueprintLayout &layout,
     const auto loader = std::find_if(entities.begin(), entities.end(), [](const auto &entity)
                                      { return entity.type == "loader_1"; });
     const int loader_width = loader == entities.end() ? 0 : loader->base_w;
+    const auto turn_supported = [&](int rotation)
+    {
+        return rotation % 180 == 0 ||
+               ((!electric_pylon_ ||
+                 (electric_pylon_->width == electric_pylon_->height &&
+                  electric_pylon_->power_range_extension->first ==
+                      electric_pylon_->power_range_extension->second)) &&
+                std::all_of(entities.begin(), entities.end(), [](const auto &entity)
+                            { return !entity.climate || entity.climate->range_x == entity.climate->range_y; }));
+    };
     auto finish = [&]
     {
         const StageTimer timer(options_.profile, ProfileStage::BlueprintLayout);
@@ -642,15 +696,19 @@ bool BlueprintSolver::solve_plan(Product &product, BlueprintLayout &layout,
         if (electric_pylon_ && layout.entities.size() > entities.size())
             product.factory_facilities[electric_pylon_->name] +=
                 layout.entities.size() - entities.size();
-        if (options_.depot_components && anchored && !network.delivery && !plan.projector)
+        if (anchored && !network.delivery && !plan.projector)
         {
-            const auto add_sites = [&](const BlueprintLayout &pose, bool half_turn)
+            const auto add_sites = [&](const BlueprintLayout &pose, int rotation)
             {
+                if (options_.blueprint_size &&
+                    (pose.bounding_width > options_.blueprint_size->first ||
+                     pose.bounding_height > options_.blueprint_size->second))
+                    return;
                 auto origins = compatible_origins(pose, network, *plan.area, loader_width,
                                                   grid_w, grid_h, true);
                 // Spread choices along the bus so the regional solver can use several copies.
                 std::vector<std::pair<int, int>> chosen;
-                if (!half_turn)
+                if (rotation == 0)
                     chosen.push_back(layout.area_origin);
                 while (!origins.empty() && chosen.size() < 6)
                 {
@@ -668,14 +726,19 @@ bool BlueprintSolver::solve_plan(Product &product, BlueprintLayout &layout,
                     if (separation(*best) == 0)
                         break;
                     chosen.push_back(*best);
-                    layout.alternate_sites.push_back({*best, half_turn});
+                    layout.alternate_sites.push_back({*best, rotation});
                     origins.erase(best);
                 }
             };
-            add_sites(layout, false);
-            auto turned = layout;
-            turned.rotate_half_turn();
-            add_sites(turned, true);
+            add_sites(layout, 0);
+            for (const int rotation : {90, 180, 270})
+            {
+                if (!turn_supported(rotation))
+                    continue;
+                auto turned = layout;
+                turned.rotate(rotation);
+                add_sites(turned, rotation);
+            }
         }
         if (plan.area)
             last_plan_ = plan;
@@ -692,29 +755,52 @@ bool BlueprintSolver::solve_plan(Product &product, BlueprintLayout &layout,
     const auto try_reuse = [&](const RoutedLayout &cached)
     {
         layout = cached.layout;
-        if (options_.blueprint_size && (layout.bounding_width > options_.blueprint_size->first ||
-                                       layout.bounding_height > options_.blueprint_size->second))
+        const auto fits_requested_size = [&](const BlueprintLayout &pose)
+        {
+            return !options_.blueprint_size ||
+                   (pose.bounding_width <= options_.blueprint_size->first &&
+                    pose.bounding_height <= options_.blueprint_size->second);
+        };
+        if (!anchored && !fits_requested_size(layout))
             return false;
         for (size_t i = 0; i < signature.entity_order.size(); ++i)
             layout.entities[signature.entity_order[i]] =
                 cached.layout.entities[cached.entity_order[i]];
-        if (anchored)
-        {
-            const auto origins =
-                compatible_origins(layout, network, *plan.area, loader_width, grid_w, grid_h);
-            if (origins.empty())
-                return false;
-            layout.bind_to_area(*plan.area, origins.front());
-        }
-        log(LogLevel::Info, product.layout_key(), ": reusing routed layout from ",
-            cached.layout.fixed_area.empty() ? "" : cached.layout.fixed_area + "/",
-            cached.layout.product_name);
         for (size_t i = 0; i < signature.stream_order.size(); ++i)
         {
             const int destination = signature.stream_order[i], source = cached.stream_order[i];
             layout.conveyor_paths[destination] = cached.layout.conveyor_paths[source];
             layout.path_phases[destination] = cached.layout.path_phases[source];
         }
+        if (anchored)
+        {
+            const auto original = layout;
+            bool bound = false;
+            for (const int rotation : {0, 180, 90, 270})
+            {
+                if (!turn_supported(rotation))
+                    continue;
+                if (rotation)
+                {
+                    layout = original;
+                    layout.rotate(rotation);
+                }
+                if (!fits_requested_size(layout))
+                    continue;
+                const auto origins =
+                    compatible_origins(layout, network, *plan.area, loader_width, grid_w, grid_h);
+                if (origins.empty())
+                    continue;
+                layout.bind_to_area(*plan.area, origins.front());
+                bound = true;
+                break;
+            }
+            if (!bound)
+                return false;
+        }
+        log(LogLevel::Info, product.layout_key(), ": reusing routed layout from ",
+            cached.layout.fixed_area.empty() ? "" : cached.layout.fixed_area + "/",
+            cached.layout.product_name);
         layout.product_name = blueprint_name;
         relabel_layout(layout, network);
         return true;
@@ -745,17 +831,62 @@ bool BlueprintSolver::solve_plan(Product &product, BlueprintLayout &layout,
 bool BlueprintSolver::generate_layout(const PlacementProblem &problem, const FactoryNetwork &network,
                                       BlueprintLayout &layout)
 {
+    RoutedPlacement result;
+    if (!place_factory(problem, network, result))
+    {
+        layout = std::move(result.layout);
+        return false;
+    }
+
+    using Clock = std::chrono::steady_clock;
+    const auto deadline_after = [](double seconds)
+    {
+        const auto now = Clock::now();
+        const std::chrono::duration<double> budget(seconds);
+        return budget < Clock::time_point::max() - now
+                   ? now + std::chrono::duration_cast<Clock::duration>(budget)
+                   : Clock::time_point::max();
+    };
+    switch (options_.compaction)
+    {
+    case CompactionAlgorithm::LineDeletion:
+        if (!problem.plan.area && !problem.standalone_plant)
+            compact_routed_blueprint(result.layout, result.streams,
+                                     std::move(result.reserved_approaches),
+                                     deadline_after(options_.compact_seconds), options_.profile,
+                                     {options_.routing, options_.profile});
+        break;
+    case CompactionAlgorithm::DestroyRepair:
+        compact_destroy_repair(problem, network, result,
+                               deadline_after(options_.compact_seconds > 0
+                                                  ? options_.compact_seconds : 0.1));
+        break;
+    case CompactionAlgorithm::ConstraintGraph:
+        compact_constraint_graph(problem, network, result,
+                                 deadline_after(options_.compact_seconds > 0
+                                                    ? options_.compact_seconds : 0.1));
+        break;
+    case CompactionAlgorithm::None:
+        break;
+    }
+    layout = std::move(result.layout);
+    return true;
+}
+
+bool BlueprintSolver::place_factory(const PlacementProblem &problem, const FactoryNetwork &network,
+                                    RoutedPlacement &result)
+{
     switch (options_.algorithm)
     {
     case BlueprintAlgorithm::CpSatGrouped:
     case BlueprintAlgorithm::CpSat:
-        return solve_cp_sat(problem, network, layout);
+        return solve_cp_sat(problem, network, result);
     case BlueprintAlgorithm::Greedy:
-        return solve_greedy(problem, network, layout);
+        return solve_greedy(problem, network, result);
     case BlueprintAlgorithm::RowExpansion:
         if (problem.plan.area)
             throw std::invalid_argument("Row expansion requires a blueprint without area-local logistics");
-        return solve_row_expansion(problem, network, layout);
+        return solve_row_expansion(problem, network, result);
     }
     throw std::invalid_argument("Unknown blueprint algorithm");
 }

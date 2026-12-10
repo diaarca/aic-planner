@@ -98,7 +98,7 @@ Use `--blueprints-only` to require successful generation for every requested tar
 
 Use `--profile` to report elapsed time in seconds for dataset extraction, recipe graph generation, production network generation, blueprint generation, and global regional optimization. The report is logged at info level. It sums work across products, areas, and retries and marks stages that were skipped. Total runtime also includes terminal views, exports, and other work outside the five stages.
 
-The blueprint breakdown separates CP-SAT model construction and updates, facility placement, candidate routing, power coverage, compaction, repair routing during compaction, layout assembly, and cache work. Facility placement reports a separate time for each algorithm that ran, including any ungrouped CP-SAT fallback. The indented rows add up to the blueprint generation total before rounding. Layout assembly covers building and finalizing the blueprint data.
+The blueprint breakdown separates CP-SAT model construction and updates, facility placement, candidate routing, power coverage, compaction, routing during compaction, layout assembly, and cache work. Placement, routing, and compaction report the algorithms used, including any ungrouped CP-SAT fallback. The indented rows add up to the blueprint generation total before rounding. Layout assembly covers building and finalizing the blueprint data.
 
 ```sh
 ./build/bin/aic_planner --profile data/wuling
@@ -112,19 +112,47 @@ nix shell nixpkgs#samply -c samply record ./build/bin/aic_planner data/wuling
 
 `--validate` checks inputs and material balances without running placement. Invalid datasets and unsupported explicitly selected recipe chains fail validation. With automatic recipes, unsupported targets are reported and counted. Ordinary planning skips unsupported targets and fails if no blueprint can be generated or the regional solve fails.
 
-Valley IV defaults to row expansion. Wuling uses area-local logistics and supports both CP-SAT modes and the experimental greedy placer. Its default is grouped CP-SAT. Both regions default to standalone crop loops that supply factories through the regional Depot.
+The dataset determines the defaults. Each setting can be overridden independently.
+
+| Setting | Valley IV | Wuling |
+| --- | --- | --- |
+| `--blueprint-algorithm` | `row-expansion` | `greedy` |
+| `--routing-algorithm` | `pathfinder` | `hybrid` |
+| `--compaction-algorithm` | `line-deletion` | `constraint-graph` |
+| Depot component factories | Disabled | `--depot-components` |
+
+Both regions default to standalone crop loops that supply factories through the regional Depot.
 
 - `--blueprint-algorithm row-expansion` packs dependency levels with minimal spacing and adds vertical room for belts and pylons before widening. It can retry unused ports and use routing conflicts to choose which gaps to expand.
 - `--blueprint-algorithm cp-sat` uses general CP-SAT placement. `--blueprint-algorithm cp-sat-grouped` also tries grouping facilities by dependency level before general placement.
-- `--blueprint-algorithm greedy` tries a bounded series of fast grid placements using port distance, footprint, and clearance. It supports area-local Depot Bus attachments and conduits. Embedded crop modules and Array projectors use CP-SAT placement. Routing and power coverage are checked for every accepted blueprint.
+- `--blueprint-algorithm greedy` tries a bounded series of grid placements using port distance, footprint, and clearance. It supports area-local Depot Bus attachments and flush connections at compatible pipe conditioners. Embedded crop modules and Array projectors use CP-SAT placement. Routing and power coverage are checked for every accepted blueprint.
 - `--depot-plants` selects standalone crop supply explicitly. `--embedded-plants` puts plant loops inside the factories that consume them.
-- `--depot-components` splits Wuling production into Depot-linked factories for solid intermediates. Each routed component can serve multiple chains, and the regional solver chooses its bus position and number of copies. [Wuling component factories](docs/MODELS.md#depot-supply)
+- `--depot-components` splits Wuling production into Depot-linked factories for solid intermediates. Each routed component can serve multiple chains, and the regional solver chooses its bus position and number of copies. Use `--no-depot-components` to keep eligible intermediate production inside the consuming factory. [Wuling component factories](docs/MODELS.md#depot-supply)
 
 For area-anchored networks with up to 12 material streams, both CP-SAT modes first try a short search that minimizes facility bounds and Manhattan distances between ports. The search relaxes uniform spacing and grouped orientations. The planner accepts a candidate after routing and power checks and continues with the regular search if the attempt runs out of time or fails those checks. The profiler reports this search as `CP-SAT compact probe`.
 
-For eligible movable layouts, the planner closes gaps by shortening straight belts across unprotected grid lines. `--compact-seconds` gives eligible searches extra time to improve a feasible layout. Greedy and CP-SAT prioritize footprint area and then transport tiles. Greedy can use the extra time to test more grid placements, including in anchored areas. Row expansion prioritizes width along the Depot edge, then area and belt length. [Placement and routing models](docs/MODELS.md#network-and-blueprint-feasibility)
+Choose routing with `--routing-algorithm pathfinder|hybrid`. The `pathfinder` router uses negotiated A*. The `hybrid` router checks capacity across horizontal and vertical cuts before path search, starts with short straight and few-bend ground routes, and can solve small groups of conflicting routes together with CP-SAT. Both modes use the same port, crossing, and obstacle checks. The profiler counts cut rejections, pattern routes, and joint repair attempts for hybrid runs.
 
-During a run, products with matching facility geometry and transport connections can share a routed layout. Each product keeps its own recipes, item labels, throughput, and startup stock. Wuling can also reuse that geometry across areas when it fits their conduit outlets and Depot Bus. The regional optimizer compares the primary recipe plan and any routed resource alternatives.
+Choose what happens after placement with `--compaction-algorithm`.
+
+- `line-deletion` removes empty rows or columns and shortens straight belts in eligible movable layouts. Set `--compact-seconds` to also give it time to reroute belts around candidate deletions.
+- `destroy-repair` repositions small groups of facilities near footprint edges or long routes. It also tries removing a strip from the facility envelope and reinserting every displaced facility. It accepts a smaller routed footprint or, at equal area, fewer transport tiles. Fixed crop modules and Array projectors keep their verified layout.
+- `constraint-graph` shifts groups of facilities along one or both axes while preserving separation and holding fixed connections in place. It keeps compatible routes between unmoved facilities when possible, reroutes the others, and checks pylon coverage. Fixed crop modules and Arrays keep their verified layout.
+- `none` returns the first routed, powered layout from the selected placer.
+
+Destroy-and-repair and constraint-graph compaction get a fresh `--compact-seconds` budget per newly placed blueprint, with 0.1 seconds by default and a cap on attempts. Cached blueprints can be reused directly. [Placement and compaction models](docs/MODELS.md#network-and-blueprint-feasibility)
+
+```sh
+./build/bin/aic_planner --blueprint-algorithm cp-sat-grouped \
+  --compaction-algorithm destroy-repair --product cuprium_part \
+  --blueprints-only --show-blueprints --profile --compact-seconds 1 data/wuling
+
+./build/bin/aic_planner --product separator_core \
+  --blueprints-only --show-blueprints --profile \
+  --placement-seconds 3 --compact-seconds 1 data/wuling
+```
+
+During a run, products with matching facility geometry and transport connections can share a routed layout. Each product keeps its own recipes, item labels, throughput, and startup stock. In Wuling, equivalent plans with movable conduit outlets share stream allocation across areas. The planner checks area supply and recipe eligibility, then tries to translate or rotate the routed geometry to match the local Depot Bus and any fixed connections. An incompatible site or a different production network can require fresh placement. The regional optimizer compares verified sites and routed recipe alternatives.
 
 Use `--blueprint-size WIDTHxHEIGHT` to set the maximum finished footprint, including routes and pylons. It also bounds the initial search box for movable layouts. Anchored layouts search in area coordinates and check the limit against the finished footprint.
 

@@ -145,21 +145,25 @@ struct BlueprintPortfolio
 
 BlueprintPortfolio generate_blueprints(const Dataset &data, const CliOptions &options,
                                        const std::vector<const Area *> &area_contexts, bool wuling,
-                                       PlannerProfile *profile)
+                                       bool depot_components, PlannerProfile *profile)
 {
     BlueprintOptions blueprint_options;
     blueprint_options.automatic_recipes = data.automatic_recipes;
     blueprint_options.placement_seconds = options.placement_seconds;
     blueprint_options.compact_seconds = options.compact_seconds;
+    blueprint_options.compaction = options.compaction_algorithm.value_or(
+        wuling ? CompactionAlgorithm::ConstraintGraph : CompactionAlgorithm::LineDeletion);
+    blueprint_options.routing = options.routing_algorithm.value_or(
+        wuling ? RoutingAlgorithm::Hybrid : RoutingAlgorithm::Pathfinder);
     blueprint_options.allow_overpasses = options.enkad_directory.empty();
     blueprint_options.blueprint_size = options.blueprint_size;
     blueprint_options.show_recipe_graph = options.show_recipe_graph;
     blueprint_options.show_production_network = options.show_production_network;
     blueprint_options.profile = profile;
     blueprint_options.depot_plants = options.depot_plants.value_or(true);
-    blueprint_options.depot_components = options.depot_components;
+    blueprint_options.depot_components = depot_components;
     blueprint_options.algorithm = options.blueprint_algorithm.value_or(
-        wuling ? BlueprintAlgorithm::CpSatGrouped : BlueprintAlgorithm::RowExpansion);
+        wuling ? BlueprintAlgorithm::Greedy : BlueprintAlgorithm::RowExpansion);
     if (wuling && blueprint_options.algorithm == BlueprintAlgorithm::RowExpansion)
         throw std::invalid_argument("Wuling requires placement with area-local logistics");
     std::vector<std::unique_ptr<BlueprintSolver>> blueprint_solvers;
@@ -227,8 +231,7 @@ BlueprintPortfolio generate_blueprints(const Dataset &data, const CliOptions &op
             for (size_t site = 0; site < sites.size(); ++site)
             {
                 auto alternate = layout;
-                if (sites[site].half_turn)
-                    alternate.rotate_half_turn();
+                alternate.rotate(sites[site].rotation);
                 alternate.bind_to_area(*area, sites[site].origin);
                 auto candidate = product;
                 candidate.site_variant = static_cast<int>(site) + 1;
@@ -380,10 +383,17 @@ void report_profile(const PlannerProfile &profile)
             report("  Facility placement", std::nullopt);
 
         const std::pair<ProfileStage, const char *> stages[] = {
-            {ProfileStage::BlueprintRouting, "  Candidate routing"},
+            {ProfileStage::BlueprintRouting, profile.hybrid_calls ? "  Candidate routing (hybrid)"
+                                                                 : "  Candidate routing (pathfinder)"},
             {ProfileStage::BlueprintPowerCoverage, "  Power coverage"},
-            {ProfileStage::BlueprintCompaction, "  Compaction"},
-            {ProfileStage::BlueprintCompactionRouting, "  Compaction repair routing"},
+            {ProfileStage::BlueprintCompaction, "  Compaction (line-deletion)"},
+            {ProfileStage::BlueprintCompactionDestroyRepair, "  Compaction (destroy-repair)"},
+            {ProfileStage::BlueprintCompactionConstraintGraph, "  Compaction (constraint-graph)"},
+            {ProfileStage::BlueprintCompactionRouting, "  Compaction routing (line-deletion)"},
+            {ProfileStage::BlueprintCompactionDestroyRepairRouting,
+             "  Compaction routing (destroy-repair)"},
+            {ProfileStage::BlueprintCompactionConstraintGraphRouting,
+             "  Compaction routing (constraint-graph)"},
             {ProfileStage::BlueprintLayout, "  Layout assembly"},
             {ProfileStage::BlueprintCache, "  Layout cache"},
         };
@@ -396,6 +406,11 @@ void report_profile(const PlannerProfile &profile)
             report_detail(name, elapsed);
         }
         report("  Other blueprint work", remaining);
+        if (profile.hybrid_calls)
+            log(profile_log_level, "Profile | Hybrid routing | ", profile.hybrid_calls,
+                " calls, ", profile.cut_rejections, " cut rejections, ", profile.pattern_routes,
+                " pattern routes, ", profile.joint_successes, "/", profile.joint_repairs,
+                " successful joint repairs");
     }
     report("Global regional optimization", profile[ProfileStage::Regional]);
     report("Total planner runtime", total);
@@ -432,7 +447,8 @@ int run_planner(const CliOptions &options, PlannerProfile *profile)
             std::cout << product.name << ": " << product.value << '\n';
         return 0;
     }
-    if (options.depot_components && !wuling)
+    const bool depot_components = options.depot_components.value_or(wuling);
+    if (depot_components && !wuling)
         throw std::invalid_argument("--depot-components requires Wuling Depot Bus logistics");
     if (area_contexts.empty())
         throw std::invalid_argument(
@@ -453,10 +469,11 @@ int run_planner(const CliOptions &options, PlannerProfile *profile)
     if (options.command == Command::Validate)
     {
         validate_production(data, area_contexts, options.depot_plants.value_or(true),
-                            options.depot_components, wuling, profile);
+                            depot_components, wuling, profile);
         return 0;
     }
-    const auto portfolio = generate_blueprints(data, options, area_contexts, wuling, profile);
+    const auto portfolio =
+        generate_blueprints(data, options, area_contexts, wuling, depot_components, profile);
     if (options.blueprints_only)
         return portfolio.blueprints_complete && portfolio.exports_complete ? 0 : 1;
     return solve_region(data, options, portfolio, profile) ? 0 : 1;

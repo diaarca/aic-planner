@@ -6,6 +6,8 @@
 #include "aic-planner/data/mineral.hpp"
 #include "aic-planner/data/product.hpp"
 #include "aic-planner/production/recipe_graph.hpp"
+#include "aic-planner/production/production_network.hpp"
+#include <chrono>
 #include <map>
 #include <memory>
 #include <string>
@@ -13,9 +15,6 @@
 
 namespace aic
 {
-struct FactoryNetwork;
-struct FactoryEntity;
-
 enum class BlueprintStatus
 {
     Success,
@@ -51,6 +50,7 @@ class BlueprintSolver
     };
     using LayoutCache = std::map<std::string, std::vector<RoutedLayout>>;
     std::shared_ptr<LayoutCache> routed_layouts_;
+    std::shared_ptr<std::map<std::string, FactoryNetwork>> allocated_networks_;
     std::optional<ProductionPlan> last_plan_;
 
     bool solve_plan(Product &product, BlueprintLayout &layout, const ProductionPlan &plan,
@@ -65,14 +65,41 @@ class BlueprintSolver
         bool complex_network, standalone_plant;
         bool anchored;
     };
+    struct RoutedPlacement
+    {
+        BlueprintLayout layout;
+        std::vector<StreamLink> streams;
+        std::vector<std::pair<int, int>> reserved_approaches;
+        std::pair<int, int> origin;
+    };
     bool generate_layout(const PlacementProblem &problem, const FactoryNetwork &network,
                          BlueprintLayout &layout);
+    bool place_factory(const PlacementProblem &problem, const FactoryNetwork &network,
+                       RoutedPlacement &result);
     bool solve_row_expansion(const PlacementProblem &problem, FactoryNetwork network,
-                             BlueprintLayout &layout);
+                             RoutedPlacement &result);
     bool solve_greedy(const PlacementProblem &problem, const FactoryNetwork &network,
-                      BlueprintLayout &layout);
+                      RoutedPlacement &result);
+    void compact_destroy_repair(const PlacementProblem &problem, const FactoryNetwork &network,
+                                RoutedPlacement &result,
+                                std::chrono::steady_clock::time_point deadline);
+    void compact_constraint_graph(const PlacementProblem &problem, const FactoryNetwork &network,
+                                  RoutedPlacement &result,
+                                  std::chrono::steady_clock::time_point deadline);
+    bool search_greedy(const PlacementProblem &problem, const FactoryNetwork &network,
+                       RoutedPlacement &result, std::chrono::steady_clock::time_point deadline,
+                       bool repairing);
+    struct RepairNeighborhood
+    {
+        std::vector<int> facilities;
+        int trimmed_side = -1;
+        int trim_depth = 0;
+    };
+    static RepairNeighborhood destroy_neighborhood(const RoutedPlacement &placement,
+                                                    std::vector<int> movable,
+                                                    size_t facility_count, int iteration);
     bool solve_cp_sat(const PlacementProblem &problem, const FactoryNetwork &network,
-                      BlueprintLayout &layout);
+                      RoutedPlacement &result);
     enum class PlacementPass
     {
         Standard,
@@ -80,7 +107,8 @@ class BlueprintSolver
         CompactProbe
     };
     bool solve_cp_sat_placement(const PlacementProblem &problem, FactoryNetwork network,
-                                const std::map<int, std::vector<int>> &stages, BlueprintLayout &layout,
+                                const std::map<int, std::vector<int>> &stages,
+                                RoutedPlacement &result,
                                 PlacementPass pass = PlacementPass::Standard, bool columns = false);
     static PlacedBlueprintEntity place_entity(const FactoryEntity &entity, int x, int y,
                                                int rotation, int instance_index);

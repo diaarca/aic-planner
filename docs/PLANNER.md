@@ -24,20 +24,22 @@ flowchart LR
 
 [`src/app/cli.cpp`](../src/app/cli.cpp) handles options. [`src/app/main.cpp`](../src/app/main.cpp) loads the dataset, creates solver contexts, and assembles the portfolio. It passes a `Product` for each candidate alongside its `BlueprintLayout`, paired by `Product::layout_key()`. The product carries the price, output timing, material costs, and Depot demands. Multiple candidates for the same sale item can have different recipes, areas, or attachment sites. Regional storage and sale accounting aggregate by item.
 
-Valley IV builds a shared portfolio and docks eligible layouts to area edges during regional solving. Wuling checks recipe eligibility in each area because available feeds, climates, and Array configurations vary. The planner can reuse routed geometry when facility shapes and stream topology match and it can bind the layout to compatible logistics in the destination area. It keeps each candidate's own recipes, item labels, and flow rates. A bounded recipe search can route up to two alternative material plans per sale target and area.
+Valley IV builds a shared portfolio and docks eligible layouts to area edges during regional solving. Wuling checks recipe eligibility in each area because feeds, climates, and Array configurations vary. Equivalent plans with movable conduits and no fixed delivery, climate provider, or Array geometry share the allocated network. The planner reuses routed geometry when facility shapes and stream topology match and the layout can translate or rotate onto compatible logistics in the destination area. Regional solving can choose among verified sites for the same geometry. Each candidate keeps its own recipes, item labels, and flow rates. A bounded recipe search can route up to two alternative material plans per sale target and area.
 
 ## Blueprint generation files
 
 | Responsibility | Implementation |
 | --- | --- |
 | Build and reuse candidates | [`blueprint_solver.cpp`](../src/blueprint/blueprint_solver.cpp) coordinates balance, stream allocation, placement, caching, and recipe alternatives. |
-| Choose facility poses | [`placement/`](../src/blueprint/placement) holds row expansion, greedy placement, and both CP-SAT modes. |
-| Route material streams | [`conveyor_router.cpp`](../src/blueprint/conveyor_router.cpp) connects belt and pipe endpoints and returns conflict information to placement. |
+| Find a feasible placement | [`placement/`](../src/blueprint/placement) holds row expansion, greedy placement, and both CP-SAT modes. |
+| Route material streams | [`routing/`](../src/blueprint/routing) holds negotiated A*, the hybrid cut and pattern checks, and joint path selection. The router returns conflict information to placement. |
 | Cover machines with pylons | [`power_coverage.cpp`](../src/blueprint/power_coverage.cpp) chooses legal pylon cells after routing. |
-| Shrink feasible layouts | [`blueprint_compactor.cpp`](../src/blueprint/blueprint_compactor.cpp) contracts safe grid lines while preserving route geometry. |
+| Shrink feasible layouts | [`compaction/`](../src/blueprint/compaction) holds line deletion, destroy-and-repair, and constraint-graph compaction. |
 | Build crop templates and transform layouts | [`plant_module.cpp`](../src/blueprint/plant_module.cpp) manages crop templates and startup stock. [`blueprint_layout.cpp`](../src/blueprint/blueprint_layout.cpp) normalizes and rotates layouts. |
 
-Placement experiments belong in `placement/`. Compare algorithms with the same production network and constraints so changes in recipe selection or stream allocation do not confound the comparison. Routing experiments work at `route_conveyors`, where ordered paths, phase and crossing information, and conflict feedback are consumed by placement, compaction, and output.
+Placement experiments belong in `placement/`. Compare algorithms with the same production network and constraints so changes in recipe selection or stream allocation do not confound the comparison. Routing experiments work at `route_conveyors`, where ordered paths, phase and crossing information, and conflict feedback are consumed by placement, compaction, and output. Hybrid routing checks realized placement poses at this boundary, so the same capacity test serves every placer.
+
+Each placer returns a routed layout with its selected stream ports, coordinate offset, and reserved approaches. The blueprint solver passes that result to the selected compactor before caching and publishing the finished layout. Destroy-and-repair uses greedy reinsertion to change a group's poses. Constraint-graph compaction moves facilities along the layout axes and can retain unaffected routes. Both use the selected router and the shared power coverage solver. [Greedy pose search](../src/blueprint/placement/greedy.cpp) · [Destroy-and-repair selection](../src/blueprint/compaction/destroy_repair.cpp) · [Constraint-graph compaction](../src/blueprint/compaction/constraint_graph.cpp)
 
 ## Trace a planning run
 

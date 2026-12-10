@@ -11,13 +11,19 @@ std::string cli_usage()
            "[--list-products] [--product name] [--blueprints-only] [--solve-seconds seconds] "
            "[--show-recipe-graph] [--show-production-network] [--show-blueprints] "
            "[--blueprint-algorithm cp-sat|cp-sat-grouped|row-expansion|greedy] "
-           "[--blueprint-size WIDTHxHEIGHT] [--depot-plants|--embedded-plants] [--depot-components] "
+           "[--routing-algorithm pathfinder|hybrid] "
+           "[--compaction-algorithm line-deletion|destroy-repair|constraint-graph|none] "
+           "[--blueprint-size WIDTHxHEIGHT] [--depot-plants|--embedded-plants] "
+           "[--depot-components|--no-depot-components] "
            "[--placement-seconds seconds] "
            "[--compact-seconds seconds] "
            "[--export-enkad directory] [--seed-loop seed] "
            "[--plant-loop plant] [--list-seed-loops] <data_folder>\n"
-           "Valley IV defaults to --blueprint-algorithm row-expansion and --depot-plants.\n"
-           "Wuling defaults to --blueprint-algorithm cp-sat-grouped and --depot-plants.\n";
+           "Valley IV defaults to row-expansion placement, pathfinder routing, and line-deletion "
+           "compaction.\n"
+           "Wuling defaults to greedy placement, hybrid routing, constraint-graph compaction, "
+           "and --depot-components.\n"
+           "Both regions default to --depot-plants.\n";
 }
 
 CliOptions parse_cli(int argc, const char *const argv[])
@@ -81,8 +87,14 @@ CliOptions parse_cli(int argc, const char *const argv[])
             else
                 options.compact_seconds = seconds;
         }
-        else if (argument == "--depot-components")
-            options.depot_components = true;
+        else if (argument == "--depot-components" || argument == "--no-depot-components")
+        {
+            const bool depot = argument == "--depot-components";
+            if (options.depot_components.has_value() && *options.depot_components != depot)
+                throw std::invalid_argument(
+                    "Choose one of --depot-components or --no-depot-components");
+            options.depot_components = depot;
+        }
         else if (argument == "--product")
             set_target(TargetKind::SaleProduct, value());
         else if (argument == "--blueprint-algorithm")
@@ -99,6 +111,32 @@ CliOptions parse_cli(int argc, const char *const argv[])
             else
                 throw std::invalid_argument("Unknown blueprint algorithm '" + algorithm +
                                             "'; choose cp-sat, cp-sat-grouped, row-expansion, or greedy");
+        }
+        else if (argument == "--compaction-algorithm")
+        {
+            const auto algorithm = value();
+            if (algorithm == "line-deletion")
+                options.compaction_algorithm = CompactionAlgorithm::LineDeletion;
+            else if (algorithm == "destroy-repair")
+                options.compaction_algorithm = CompactionAlgorithm::DestroyRepair;
+            else if (algorithm == "constraint-graph")
+                options.compaction_algorithm = CompactionAlgorithm::ConstraintGraph;
+            else if (algorithm == "none")
+                options.compaction_algorithm = CompactionAlgorithm::None;
+            else
+                throw std::invalid_argument("Unknown compaction algorithm '" + algorithm +
+                                            "'; choose line-deletion, destroy-repair, constraint-graph, or none");
+        }
+        else if (argument == "--routing-algorithm")
+        {
+            const auto algorithm = value();
+            if (algorithm == "pathfinder")
+                options.routing_algorithm = RoutingAlgorithm::Pathfinder;
+            else if (algorithm == "hybrid")
+                options.routing_algorithm = RoutingAlgorithm::Hybrid;
+            else
+                throw std::invalid_argument("Unknown routing algorithm '" + algorithm +
+                                            "'; choose pathfinder or hybrid");
         }
         else if (argument == "--blueprint-size")
         {
@@ -161,6 +199,10 @@ CliOptions parse_cli(int argc, const char *const argv[])
         throw std::invalid_argument("--blueprint-size requires blueprint generation");
     if (options.blueprint_algorithm && options.command != Command::Plan)
         throw std::invalid_argument("--blueprint-algorithm requires blueprint generation");
+    if (options.compaction_algorithm && options.command != Command::Plan)
+        throw std::invalid_argument("--compaction-algorithm requires blueprint generation");
+    if (options.routing_algorithm && options.command != Command::Plan)
+        throw std::invalid_argument("--routing-algorithm requires blueprint generation");
     if (options.depot_plants.has_value() && options.command != Command::Plan)
         throw std::invalid_argument(
             "--depot-plants and --embedded-plants require blueprint generation");

@@ -87,7 +87,7 @@ std::array<std::set<int>, 2> protected_lines(const BlueprintLayout &layout,
 
 void compact_routed_blueprint(BlueprintLayout &layout, const std::vector<StreamLink> &streams,
                               std::vector<Cell> approaches, Clock::time_point repair_deadline,
-                              PlannerProfile *profile)
+                              PlannerProfile *profile, RoutingOptions routing_options)
 {
     const StageTimer timer(profile, ProfileStage::BlueprintCompaction);
     auto normalize = [&](BlueprintLayout &current)
@@ -187,7 +187,7 @@ void compact_routed_blueprint(BlueprintLayout &layout, const std::vector<StreamL
                                 return route_conveyors(candidate, candidate_streams,
                                                        layout.bounding_width - (axis == 0),
                                                        layout.bounding_height - (axis == 1),
-                                                       deadline, false);
+                                                       deadline, false, false, {}, routing_options);
                             });
                         if (!routing.feasible)
                             continue;

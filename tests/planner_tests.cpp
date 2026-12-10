@@ -104,6 +104,26 @@ void command_line()
               parse({"--blueprint-algorithm", "greedy", "data/test"}).blueprint_algorithm ==
                   BlueprintAlgorithm::Greedy,
           "Blueprint algorithm selection must distinguish the placement modes");
+    const auto combined = parse({"--blueprint-algorithm", "row-expansion",
+                                 "--compaction-algorithm", "destroy-repair", "data/test"});
+    check(combined.blueprint_algorithm == BlueprintAlgorithm::RowExpansion &&
+              combined.compaction_algorithm == CompactionAlgorithm::DestroyRepair &&
+              parse({"--compaction-algorithm", "line-deletion", "data/test"}).compaction_algorithm ==
+                  CompactionAlgorithm::LineDeletion &&
+              parse({"--compaction-algorithm", "none", "data/test"}).compaction_algorithm ==
+                  CompactionAlgorithm::None,
+          "Compaction and placement must be independently selectable");
+    rejects([&] { parse({"--compaction-algorithm", "invalid", "data/test"}); },
+            "Unknown compaction algorithm");
+    check(parse({"--routing-algorithm", "hybrid", "--compaction-algorithm", "constraint-graph",
+                 "data/test"}).routing_algorithm == RoutingAlgorithm::Hybrid &&
+              parse({"--compaction-algorithm", "constraint-graph", "data/test"}).compaction_algorithm ==
+                  CompactionAlgorithm::ConstraintGraph,
+          "Hybrid routing and constraint-graph compaction can be selected independently");
+    rejects([&] { parse({"--routing-algorithm", "invalid", "data/test"}); },
+            "Unknown routing algorithm");
+    rejects([&] { parse({"--validate", "--compaction-algorithm", "none", "data/test"}); },
+            "requires blueprint generation");
     rejects([&] { parse({"--blueprint-algorithm", "invalid", "data/test"}); },
             "choose cp-sat");
     rejects([&] { parse({"--validate", "--blueprint-algorithm", "cp-sat", "data/test"}); },
@@ -113,6 +133,12 @@ void command_line()
           "Plant supply flags must select distinct modes");
     rejects([&] { parse({"--depot-plants", "--embedded-plants", "data/test"}); },
             "Choose one of --depot-plants or --embedded-plants");
+    check(!parse({"data/wuling"}).depot_components.has_value() &&
+              parse({"--depot-components", "data/wuling"}).depot_components == true &&
+              parse({"--validate", "--no-depot-components", "data/wuling"}).depot_components == false,
+          "Component supply defaults to the region and supports explicit overrides");
+    rejects([&] { parse({"--depot-components", "--no-depot-components", "data/wuling"}); },
+            "Choose one of --depot-components or --no-depot-components");
     check(parse({"--blueprint-size", "62x50", "data/valley_iv"}).blueprint_size ==
               std::make_pair(62, 50),
           "Blueprint size parses separate width and height limits");
@@ -188,7 +214,7 @@ void layout_geometry()
     docked.conveyor_items[{1, 0}] = "ore";
     docked.conveyor_overpasses = {{1, 0}};
     docked.needed_climates = {{1, 11, 21, 3, 1}};
-    docked.rotate_half_turn();
+    docked.rotate(180);
     check(docked.entities[0].x == 5 && docked.entities[0].y == 4 &&
               docked.entities[0].ports[0].fy == 1 &&
               docked.conveyor_paths[0].front() == std::pair{7, 4} &&
@@ -197,6 +223,13 @@ void layout_geometry()
               docked.conveyor_overpasses.front() == std::pair{7, 5} &&
               docked.needed_climates.front().x == 15 && docked.needed_climates.front().y == 24,
           "A half-turn preserves routed blueprint geometry and translates the climate with it");
+    docked.rotate(270);
+    check(docked.bounding_width == 6 && docked.bounding_height == 9 &&
+              docked.conveyor_paths[0].front() == std::pair{1, 7} &&
+              docked.conveyor_items.at({0, 7}) == "ore" &&
+              docked.needed_climates.front().x == 11 && docked.needed_climates.front().y == 25 &&
+              docked.needed_climates.front().width == 1 && docked.needed_climates.front().height == 3,
+          "A quarter-turn transforms the bbox, routes, and absolute climate coverage together");
     BlueprintLayout layout;
     entity.x = -3;
     entity.y = 4;
@@ -249,6 +282,37 @@ void routed_compaction()
     const auto compaction_time = profile[ProfileStage::BlueprintCompaction];
     check(repair_time && compaction_time && *repair_time <= *compaction_time,
           "Compaction repair routing should be measured within compaction");
+}
+
+void hybrid_routing()
+{
+    BlueprintLayout layout;
+    for (const int row : {1, 3})
+        for (const bool input : {false, true})
+        {
+            PlacedBlueprintEntity entity;
+            entity.x = input ? 8 : 0;
+            entity.y = row;
+            entity.width = entity.height = 1;
+            entity.ports.push_back({entity.x, row, input, input ? -1 : 1, 0,
+                                    TransportMedium::Solid, {}});
+            layout.entities.push_back(entity);
+        }
+    std::vector<StreamLink> streams{{0, 0, 1, 0, "a"}, {2, 0, 3, 0, "b"}};
+    PlannerProfile profile;
+    const auto route = [&]
+    {
+        return route_conveyors(layout, streams, 9, 5, PlannerProfile::Clock::time_point::max(),
+                               true, false, {}, {RoutingAlgorithm::Hybrid, &profile});
+    };
+    layout.blocked_tiles = {{4, 0}, {4, 1}, {4, 3}, {4, 4}};
+    const auto rejected = route();
+    check(!rejected.feasible && profile.cut_rejections == 1 &&
+              rejected.conflicted_stream_indices == std::vector<int>{0, 1},
+          "An overloaded channel rejects both streams even when perpendicular bridges are allowed");
+    layout.blocked_tiles.clear();
+    check(route().feasible && profile.pattern_routes == 2 && layout.belt_tiles() == 14,
+          "Hybrid routing verifies two independent straight patterns");
 }
 
 void dependencies(const Dataset &fixture)
@@ -1090,6 +1154,77 @@ void blueprint(const Dataset &fixture)
     }
 }
 
+void destroy_repair(const Dataset &fixture)
+{
+    for (const auto &[algorithm, stage] :
+         {std::pair{BlueprintAlgorithm::RowExpansion, ProfileStage::BlueprintPlacementRowExpansion},
+          std::pair{BlueprintAlgorithm::Greedy, ProfileStage::BlueprintPlacementGreedy}})
+    {
+        BlueprintOptions options;
+        options.algorithm = algorithm;
+        options.compaction = CompactionAlgorithm::None;
+        options.placement_seconds = 5;
+        PlannerProfile profile;
+        options.profile = &profile;
+        Product target;
+        target.name = "sc_valley_battery";
+        BlueprintLayout initial, refined;
+        BlueprintSolver seed_solver(fixture.facilities, fixture.region.resources, fixture.areas,
+                                    options);
+        check(seed_solver.solve(target, initial) &&
+                  !profile[ProfileStage::BlueprintCompaction].has_value() &&
+                  !profile[ProfileStage::BlueprintCompactionDestroyRepair].has_value(),
+              "The placer should return its initial battery with compaction disabled");
+
+        profile = PlannerProfile{};
+        options.compaction = CompactionAlgorithm::DestroyRepair;
+        options.compact_seconds = 2;
+        BlueprintSolver repair_solver(fixture.facilities, fixture.region.resources, fixture.areas,
+                                      options, &seed_solver);
+        check(repair_solver.solve(target, refined) && refined.is_conveyor_feasible &&
+                  refined.output_per_minute == 6 &&
+                  refined.conveyor_paths.size() == initial.conveyor_paths.size() &&
+                  refined.depot_length == initial.depot_length,
+              "Destroy-and-repair preserves the routed battery's output and connections");
+        const int area = refined.bounding_width * refined.bounding_height;
+        const int initial_area = initial.bounding_width * initial.bounding_height;
+        check(area <= initial_area && (algorithm != BlueprintAlgorithm::Greedy || area < initial_area),
+              "Compaction retains good seeds and improves the greedy battery footprint");
+        check(profile[stage].has_value() &&
+                  profile[ProfileStage::BlueprintCompactionDestroyRepair].has_value() &&
+                  profile[ProfileStage::BlueprintCompactionDestroyRepairRouting].has_value() &&
+                  !profile[ProfileStage::BlueprintCompaction].has_value(),
+              "Placement and destroy-and-repair should report separate timings");
+    }
+}
+
+void graph_compaction(const Dataset &fixture)
+{
+    BlueprintOptions options;
+    options.algorithm = BlueprintAlgorithm::RowExpansion;
+    options.routing = RoutingAlgorithm::Hybrid;
+    options.compaction = CompactionAlgorithm::None;
+    Product target;
+    target.name = "sc_valley_battery";
+    BlueprintSolver seed(fixture.facilities, fixture.region.resources, fixture.areas, options);
+    BlueprintLayout initial, refined;
+    check(seed.solve(target, initial), "Hybrid routing can produce the full-speed battery seed");
+
+    PlannerProfile profile;
+    options.profile = &profile;
+    options.compaction = CompactionAlgorithm::ConstraintGraph;
+    options.compact_seconds = 1;
+    BlueprintSolver solver(fixture.facilities, fixture.region.resources, fixture.areas, options);
+    check(solver.solve(target, refined) && refined.is_conveyor_feasible &&
+              refined.output_per_minute == initial.output_per_minute &&
+              refined.depot_length == initial.depot_length &&
+              refined.conveyor_paths.size() == initial.conveyor_paths.size() &&
+              refined.bounding_width * refined.bounding_height <=
+                  initial.bounding_width * initial.bounding_height &&
+              profile[ProfileStage::BlueprintCompactionConstraintGraphRouting].has_value(),
+          "Constraint-graph compaction reroutes a legal battery seed and preserves production");
+}
+
 void wuling(const std::filesystem::path &root)
 {
     const auto reference = Dataset::load(root / "data/wuling");
@@ -1208,6 +1343,12 @@ void wuling(const std::filesystem::path &root)
                   .feasible &&
               crossing.pipe_belt_crossings.size() == 1,
           "A supported elevated pipe can cross a straight belt");
+    check(route_conveyors(crossing, crossing_links, 7, 7,
+                          PlannerProfile::Clock::time_point::max(), true, true, {},
+                          {RoutingAlgorithm::Hybrid})
+                  .feasible &&
+              crossing.pipe_belt_crossings.size() == 1,
+          "Hybrid routing keeps the same perpendicular belt and pipe crossing rules");
 
     BlueprintLayout over_depot;
     over_depot.depot_bus = {{"log_hongs_bus", 1, 0, 0, 1, 1}};
@@ -1318,6 +1459,54 @@ void wuling(const std::filesystem::path &root)
     check(greedy_profile[ProfileStage::BlueprintPlacementGreedy].has_value() &&
               !greedy_profile[ProfileStage::BlueprintPlacementModel].has_value(),
           "Greedy placement bypasses the CP-SAT facility model");
+    auto portable = area;
+    portable.name = "portable";
+    portable.movable_conduit_outlets = true;
+    portable.rebuilding_port.reset();
+    auto portable_options = greedy_options;
+    portable_options.local_area = &portable;
+    BlueprintSolver portable_solver(data.facilities, data.region.resources, data.areas,
+                                    portable_options);
+    auto portable_copper = copper;
+    portable_copper.candidate_area = portable.name;
+    BlueprintLayout portable_layout;
+    check(portable_solver.solve(portable_copper, portable_layout) &&
+              !portable_layout.alternate_sites.empty(),
+          "Anchored blueprints offer verified sites with standard Depot logistics");
+
+    auto vertical = portable;
+    vertical.name = "vertical";
+    std::swap(vertical.pac_width, vertical.pac_height);
+    for (auto &piece : vertical.depot_bus)
+    {
+        const int x = piece.x;
+        piece.x = piece.y;
+        piece.y = static_cast<int>(portable.pac_width) - x - piece.width;
+        std::swap(piece.width, piece.height);
+        piece.rotation = (piece.rotation + 90) % 360;
+    }
+    portable_options.local_area = &vertical;
+    BlueprintSolver vertical_solver(data.facilities, data.region.resources, data.areas,
+                                    portable_options, &portable_solver);
+    portable_copper.candidate_area = vertical.name;
+    BlueprintLayout vertical_layout;
+    check(vertical_solver.solve(portable_copper, vertical_layout, true) &&
+              vertical_layout.output_per_minute == 30 && matches_depot(vertical_layout, vertical) &&
+              vertical_layout.bounding_width == portable_layout.bounding_height &&
+              vertical_layout.bounding_height == portable_layout.bounding_width &&
+              !vertical_layout.overlaps_depot_bus(vertical.depot_bus, vertical_layout.area_origin),
+          "A cached blueprint can dock to a rotated Depot Bus without running placement again");
+    auto repair_options = greedy_options;
+    repair_options.algorithm = BlueprintAlgorithm::CpSat;
+    repair_options.compaction = CompactionAlgorithm::DestroyRepair;
+    BlueprintSolver repair(data.facilities, data.region.resources, data.areas, repair_options);
+    auto repair_copper = copper;
+    BlueprintLayout repair_layout;
+    check(repair.solve(repair_copper, repair_layout) && repair_layout.output_per_minute == 30 &&
+              repair_layout.is_conveyor_feasible && matches_depot(repair_layout, area) &&
+              std::count(repair_layout.path_phases.begin(), repair_layout.path_phases.end(),
+                         MaterialPhase::Liquid) == 2,
+          "Destroy-and-repair preserves the anchored Depot and pipe connections");
     greedy_options.depot_components = true;
     BlueprintSolver modular(data.facilities, data.region.resources, data.areas, greedy_options);
     auto modular_part = copper;
@@ -1636,6 +1825,7 @@ int main(int argc, char **argv)
         facility_label_width();
         layout_geometry();
         routed_compaction();
+        hybrid_routing();
         dependencies(fixture);
         invalid_datasets(root);
         const auto imported = Dataset::load(root / "data/valley_iv");
@@ -1662,6 +1852,8 @@ int main(int argc, char **argv)
         regional_model();
         regional_depot_plant_supply();
         blueprint(fixture);
+        destroy_repair(fixture);
+        graph_compaction(fixture);
         wuling(root);
 
         narrow_row_expansion(fixture);
