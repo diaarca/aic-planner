@@ -96,6 +96,22 @@ A normal run reports blueprint generation progress and displays the regional pla
 
 Use `--blueprints-only` to require successful generation for every requested target and skip regional optimization. Combine it with `--show-blueprints` to inspect the factory maps. The `--plant-loop` and `--seed-loop` commands skip regional optimization automatically. Progress and diagnostics go to stderr. Plans and requested views go to stdout. Select diagnostic detail with `--log-level error|warning|info|debug`.
 
+### Require minimum production
+
+Use `--min-production NAME=RATE` to require a sellable product's net output in positive whole units per minute. Repeat the flag for different products. Get their names with `--list-products`.
+
+```sh
+./build/bin/aic_planner --min-production ferrium_part=10 \
+  --min-production sc_valley_battery=6 data/test
+./build/bin/aic_planner --min-production heavy_xiranite=12 data/wuling
+```
+
+The regional solver enforces all minimums together while maximizing net sale value with the available materials, power, and space. The requested products remain eligible for sale and can exceed their minimums. Rates add up across factory variants and areas. The minimum applies to output available after Depot consumption and fuel burn. Use this flag in a full regional run, with `--product` and `--blueprints-only` omitted.
+
+`OPTIMAL` and `FEASIBLE` both confirm that the minimums were met. `INFEASIBLE` means the generated blueprints and regional constraints cannot satisfy all targets. `UNKNOWN` means the search ended without a feasible plan or a proof of infeasibility. Both failure statuses return a nonzero exit code. [Regional solver results](docs/MODELS.md#solver-results)
+
+### Inspect performance and choose algorithms
+
 Use `--profile` to report elapsed time in seconds for dataset extraction, recipe graph generation, production network generation, blueprint generation, and global regional optimization. The report is logged at info level. It sums work across products, areas, and retries and marks stages that were skipped. Total runtime also includes terminal views, exports, and other work outside the five stages.
 
 The blueprint breakdown separates CP-SAT model construction and updates, facility placement, candidate routing, power coverage, compaction, routing during compaction, layout assembly, and cache work. Placement, routing, and compaction report the algorithms used, including any ungrouped CP-SAT fallback. The indented rows add up to the blueprint generation total before rounding. Layout assembly covers building and finalizing the blueprint data.

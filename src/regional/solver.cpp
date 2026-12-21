@@ -9,6 +9,7 @@
 #include <numeric>
 #include <set>
 #include <stdexcept>
+#include <utility>
 
 namespace aic
 {
@@ -18,10 +19,15 @@ using namespace operations_research::sat;
 
 Solver::Solver(const std::vector<Product> &products, const std::vector<Mineral> &mineral_limits,
                const std::vector<Area> &areas, const std::vector<Fuel> &fuels,
-               const std::map<std::string, double> &facility_power, const Region &region)
+               const std::map<std::string, double> &facility_power, const Region &region,
+               std::map<std::string, int> minimum_production)
     : products_(products), mineral_limits_(mineral_limits), areas_(areas), fuels_(fuels),
-      facility_power_(facility_power), region_(region), obj_scale_factor_(60)
+      facility_power_(facility_power), region_(region),
+      minimum_production_(std::move(minimum_production)), obj_scale_factor_(60)
 {
+    for (const auto &[item, rate] : minimum_production_)
+        if (rate <= 0)
+            throw std::invalid_argument("Minimum production rate must be positive for " + item);
 }
 
 void Solver::set_blueprint_layouts(const std::map<std::string, BlueprintLayout> &layouts)
@@ -66,6 +72,9 @@ bool Solver::solve(PlannerProfile *profile)
             log(LogLevel::Error, "Regional solver status: UNKNOWN. No feasible plan found before ",
                 "search stopped (", response_.wall_time(), " s, --solve-seconds ",
                 time_limit_seconds_, "). Feasibility is unresolved.");
+        else if (response_.status() == CpSolverStatus::INFEASIBLE && !minimum_production_.empty())
+            log(LogLevel::Error, "Regional solver status: INFEASIBLE. No plan meets all minimum ",
+                "production requirements with the generated blueprints and regional constraints.");
         else
             log(LogLevel::Error, "Regional solver status: ", status(),
                 response_.solution_info().empty() ? "" : ". ", response_.solution_info());
@@ -365,27 +374,28 @@ void Solver::declare_production_constraints()
     }
     cp_model_.Maximize(objective);
 
-    // Storage Capacity Constraint
+    for (const auto &[item, rate] : minimum_production_)
+        if (production_by_item.find(item) == production_by_item.end())
+        {
+            log(LogLevel::Warning, "No routed blueprint for minimum production of ", item);
+            cp_model_.AddGreaterOrEqual(LinearExpr{}, rate);
+        }
+
+    // Both storage and minimum production use the output left after fuel burn.
     for (const auto &[item, produced] : production_by_item)
     {
-        if (fuel_map.count(item))
+        int64_t denominator = 1;
+        LinearExpr net_output = produced;
+        if (const auto fuel = fuel_map.find(item); fuel != fuel_map.end())
         {
-            size_t fu = fuel_map.at(item);
-            int64_t d_fu = static_cast<int64_t>(fuels_[fu].duration);
-
-            LinearExpr c_storage_capa;
-            c_storage_capa += produced * d_fu;
-            c_storage_capa += LinearExpr::Term(num_batteries_active_[fu], -60);
-            int64_t max_storage =
-                static_cast<int64_t>((region_.storage / (inventory_horizon_hours * 60.0)) * d_fu);
-            cp_model_.AddLessOrEqual(c_storage_capa, max_storage);
+            denominator = static_cast<int64_t>(fuels_[fuel->second].duration);
+            net_output = produced * denominator - num_batteries_active_[fuel->second] * 60;
         }
-        else
-        {
-            int64_t max_storage =
-                static_cast<int64_t>(region_.storage / (inventory_horizon_hours * 60.0));
-            cp_model_.AddLessOrEqual(produced, max_storage);
-        }
+        const auto max_storage = static_cast<int64_t>(
+            region_.storage / (inventory_horizon_hours * 60.0) * denominator);
+        cp_model_.AddLessOrEqual(net_output, max_storage);
+        if (const auto minimum = minimum_production_.find(item); minimum != minimum_production_.end())
+            cp_model_.AddGreaterOrEqual(net_output, minimum->second * denominator);
     }
 
     std::map<std::string, LinearExpr> coproducts;

@@ -308,7 +308,7 @@ BlueprintPortfolio generate_blueprints(const Dataset &data, const CliOptions &op
     }
 
     log(LogLevel::Info, "Blueprints generated: ", generated.size(), "/", requested_blueprints);
-    if (portfolio.products.empty())
+    if (portfolio.products.empty() && options.minimum_production.empty())
         throw std::runtime_error("No supported, successfully routed target blueprints");
     portfolio.blueprints_complete = generated.size() == requested_blueprints;
     portfolio.exports_complete =
@@ -320,14 +320,15 @@ BlueprintPortfolio generate_blueprints(const Dataset &data, const CliOptions &op
 }
 
 bool solve_region(const Dataset &data, const CliOptions &options,
-                  const BlueprintPortfolio &portfolio, PlannerProfile *profile)
+                  const BlueprintPortfolio &portfolio, std::map<std::string, int> minimum_production,
+                  PlannerProfile *profile)
 {
     std::map<std::string, double> facility_powers;
     for (const auto &facility : data.facilities)
         facility_powers[facility.name] = facility.power;
     log(LogLevel::Info, "Optimizing regional production");
     Solver solver(portfolio.products, data.region.resources, data.areas, data.fuels,
-                  facility_powers, data.region);
+                  facility_powers, data.region, std::move(minimum_production));
     solver.set_blueprint_layouts(portfolio.layouts);
     solver.set_time_limit(options.solve_seconds);
     solver.set_render_layouts(options.show_blueprints);
@@ -432,6 +433,16 @@ int run_planner(const CliOptions &options, PlannerProfile *profile)
     RecipeGraph graph(data.facilities, data.region.resources, data.automatic_recipes,
                       area_contexts.empty() ? nullptr : area_contexts.front(), profile);
     select_target(data, options, graph, wuling);
+    std::map<std::string, int> minimum_production;
+    for (const auto &[target, rate] : options.minimum_production)
+    {
+        const auto name = data.item_name(target);
+        if (std::none_of(data.products.begin(), data.products.end(),
+                         [&](const Product &product) { return product.name == name; }))
+            throw std::invalid_argument("Unknown sale product for --min-production: " + target);
+        if (!minimum_production.emplace(name, rate).second)
+            throw std::invalid_argument("Duplicate --min-production target: " + name);
+    }
     if (options.command == Command::ListSeedLoops)
     {
         std::cout << "Seed output | Starter flower type\n";
@@ -476,7 +487,7 @@ int run_planner(const CliOptions &options, PlannerProfile *profile)
         generate_blueprints(data, options, area_contexts, wuling, depot_components, profile);
     if (options.blueprints_only)
         return portfolio.blueprints_complete && portfolio.exports_complete ? 0 : 1;
-    return solve_region(data, options, portfolio, profile) ? 0 : 1;
+    return solve_region(data, options, portfolio, std::move(minimum_production), profile) ? 0 : 1;
 }
 } // namespace
 

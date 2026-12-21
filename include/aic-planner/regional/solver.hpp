@@ -23,7 +23,8 @@ class Solver
   public:
     Solver(const std::vector<Product> &products, const std::vector<Mineral> &mineral_limits,
            const std::vector<Area> &areas, const std::vector<Fuel> &fuels,
-           const std::map<std::string, double> &facility_power, const Region &region);
+           const std::map<std::string, double> &facility_power, const Region &region,
+           std::map<std::string, int> minimum_production = {});
     bool solve(PlannerProfile *profile = nullptr);
     void set_time_limit(double seconds)
     {
@@ -58,6 +59,7 @@ class Solver
     const std::vector<Fuel> &fuels_;
     const std::map<std::string, double> &facility_power_;
     const Region &region_;
+    const std::map<std::string, int> minimum_production_;
 
     operations_research::sat::CpModelBuilder cp_model_;
     operations_research::sat::CpSolverResponse response_;
