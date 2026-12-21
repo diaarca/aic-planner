@@ -9,6 +9,7 @@ std::string cli_usage()
 {
     return "Usage: aic_planner [--log-level error|warning|info|debug] [--profile] [--validate] "
            "[--list-products] [--product name] [--blueprints-only] [--solve-seconds seconds] "
+           "[--min-production NAME=RATE]... "
            "[--show-recipe-graph] [--show-production-network] [--show-blueprints] "
            "[--blueprint-algorithm cp-sat|cp-sat-grouped|row-expansion|greedy] "
            "[--routing-algorithm pathfinder|hybrid] "
@@ -23,7 +24,9 @@ std::string cli_usage()
            "compaction.\n"
            "Wuling defaults to greedy placement, hybrid routing, constraint-graph compaction, "
            "and --depot-components.\n"
-           "Both regions default to --depot-plants.\n";
+           "Both regions default to --depot-plants.\n"
+           "--min-production requires a minimum net rate in whole units per minute for a "
+           "sellable product during regional planning. Repeat for different products.\n";
 }
 
 CliOptions parse_cli(int argc, const char *const argv[])
@@ -97,6 +100,22 @@ CliOptions parse_cli(int argc, const char *const argv[])
         }
         else if (argument == "--product")
             set_target(TargetKind::SaleProduct, value());
+        else if (argument == "--min-production")
+        {
+            const auto target = value();
+            const auto separator = target.find('=');
+            const auto error = "--min-production requires NAME=RATE with a positive whole rate";
+            if (separator == std::string::npos || separator == 0)
+                throw std::invalid_argument(error);
+            int rate = 0;
+            const auto end = target.data() + target.size();
+            const auto result = std::from_chars(target.data() + separator + 1, end, rate);
+            if (result.ec != std::errc{} || result.ptr != end || rate <= 0)
+                throw std::invalid_argument(error);
+            const auto name = target.substr(0, separator);
+            if (!options.minimum_production.emplace(name, rate).second)
+                throw std::invalid_argument("Duplicate --min-production target: " + name);
+        }
         else if (argument == "--blueprint-algorithm")
         {
             const auto algorithm = value();
@@ -217,6 +236,10 @@ CliOptions parse_cli(int argc, const char *const argv[])
                 "A plant/seed loop cannot be combined with listing or validation");
         options.blueprints_only = true;
     }
+    if (!options.minimum_production.empty() &&
+        (options.command != Command::Plan || options.blueprints_only || !options.target.empty()))
+        throw std::invalid_argument("--min-production requires regional planning without "
+                                    "--product or a blueprint-only mode");
     return options;
 }
 } // namespace aic

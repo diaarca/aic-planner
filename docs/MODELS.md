@@ -131,6 +131,7 @@ In the constraints below, $G_b$ is gross output charged to a candidate, equal to
 | Local inputs | For finite area input $i$, $\sum_b \ell_{bi}n_{ba}\le U_{ai}$, with full-speed local demand $\ell_{bi}$ per copy and supply $U_{ai}$. The Wuling reference dataset budgets Inergen, Xiragen, and Precipitation Acid and treats upstream water as unlimited. |
 | Power | $P_{\rm fixed}+\sum_b P_b N_b\le P_{\rm base}+\sum_f P_f k_f$, with draw $P_b$ per factory and generation $P_f$ per active battery. |
 | Storage and fuel | Primary output satisfies $0\le Q_i-B_i\le S/2880$, where $B_i=60 k_f/d_f$ for a fuel item or zero otherwise. The inventory horizon is 48 hours, or 2,880 minutes. Retained coproducts and Depot surplus are also bounded. |
+| Minimum production | Each `--min-production` target $i$ imposes $Q_i-B_i\ge M_i$, where $M_i$ is the requested whole units per minute. Depot balances account for internal demand before assigning $Q_i$. The sale objective still applies to all products. |
 | Infrastructure | For facility type $j$ with cap $L_j$, $F^{\rm fixed}_j+\sum_b F_{bj}N_b\le L_j$, where $F_{bj}$ is its count per copy. Area Depot caps apply the equivalent inequality to $n_{ba}$ and count each shared bus piece once. |
 | Rebuilding | The sum of $q_b$ over rebuilding candidates delivering the same item equals the configured demand for that item. |
 

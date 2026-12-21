@@ -67,6 +67,22 @@ void command_line()
           "Product selection remains available during validation");
     rejects([&] { parse({"--no-layouts", "data/test"}); }, "Unknown argument");
     rejects([&] { parse({"--product", "--show-blueprints", "data/test"}); }, "Missing value");
+    const auto minimums = parse({"--min-production", "ferrium_part=4", "--min-production",
+                                 "sc_valley_battery=6", "data/test"});
+    check(minimums.minimum_production ==
+              std::map<std::string, int>{{"ferrium_part", 4}, {"sc_valley_battery", 6}},
+          "Regional planning accepts minimum rates for multiple sale products");
+    for (const auto *invalid : {"part", "=4", "part=", "part=0", "part=-1", "part=1.5",
+                                "part=99999999999"})
+        rejects([&] { parse({"--min-production", invalid, "data/test"}); }, "positive whole rate");
+    rejects([&] { parse({"--min-production", "part=4", "--min-production", "part=5", "data/test"}); },
+            "Duplicate --min-production target");
+    rejects([&] { parse({"--min-production", "part=4", "--product", "part", "data/test"}); },
+            "requires regional planning");
+    rejects([&] { parse({"--validate", "--min-production", "part=4", "data/test"}); },
+            "requires regional planning");
+    rejects([&] { parse({"--blueprints-only", "--min-production", "part=4", "data/test"}); },
+            "requires regional planning");
     rejects(
         [&] {
             parse({"--seed-loop", "sandleaf_seed", "--plant-loop", "sandleaf", "data/valley_iv"});
@@ -939,6 +955,18 @@ void regional_model()
     self_powered.set_blueprint_layouts({{"battery", rectangle}});
     check(self_powered.solve() && self_powered.objective_value() == 1,
           "Fuel production must include both the unit sold and the unit burned");
+    region.storage = 80000;
+    resources[0].limit = 2;
+    Solver battery_minimum(products, resources, areas, fuels, powers, region, {{"battery", 2}});
+    battery_minimum.set_render_layouts(false);
+    battery_minimum.set_blueprint_layouts({{"battery", rectangle}});
+    check(!battery_minimum.solve() && battery_minimum.status() == "INFEASIBLE",
+          "Fuel burned for power cannot satisfy a minimum production requirement");
+    resources[0].limit = 3;
+    check(battery_minimum.solve() && battery_minimum.objective_value() == 2,
+          "Net battery output can meet the target when more ore is available");
+    region.storage = 2880;
+    resources[0].limit = 100;
 
     Product anchor;
     anchor.candidate_area = area.name;
@@ -1037,6 +1065,60 @@ void regional_model()
           "Regional solving rejects already installed Depot Bus pieces above the area cap");
 }
 
+void regional_minimum_production()
+{
+    Product part;
+    part.name = "part";
+    part.value = 1;
+    part.production_time = 60;
+    part.mineral_consumption["ore"] = 1;
+    part.candidate_area = "first";
+    auto other_part = part;
+    other_part.candidate_area = "second";
+    other_part.recipe_variant = 1;
+    auto valuable = part;
+    valuable.name = "valuable";
+    valuable.value = 10;
+    valuable.production_time = 10;
+    valuable.candidate_area = "third";
+    const std::vector<Product> products{part, other_part, valuable};
+    const std::vector<Mineral> resources{{"ore", 6}};
+    const std::vector<Fuel> fuels;
+    const std::map<std::string, double> powers;
+    Region region;
+    region.storage = 80000;
+
+    std::vector<Area> areas;
+    std::map<std::string, BlueprintLayout> layouts;
+    for (const auto &product : products)
+    {
+        Area area;
+        area.name = product.candidate_area;
+        area.pac_width = area.pac_height = 4;
+        areas.push_back(area);
+        BlueprintLayout layout;
+        layout.bounding_width = layout.bounding_height = 4;
+        layout.fixed_area = area.name;
+        layouts.emplace(product.layout_key(), layout);
+    }
+    const auto solve = [&](std::map<std::string, int> minimums)
+    {
+        Solver solver(products, resources, areas, fuels, powers, region, minimums);
+        solver.set_render_layouts(false);
+        solver.set_blueprint_layouts(layouts);
+        const auto solved = solver.solve();
+        return std::make_pair(solver.status(), solved ? solver.objective_value() : 0);
+    };
+    check(solve({}) == std::make_pair(std::string("OPTIMAL"), 60.0),
+          "Unconstrained planning can spend all ore on the highest-value product");
+    check(solve({{"part", 2}, {"valuable", 3}}) == std::make_pair(std::string("OPTIMAL"), 42.0),
+          "Minimums sum recipe variants across areas and leave the remaining ore for sale value");
+    check(solve({{"part", 2}, {"valuable", 5}}).first == "INFEASIBLE",
+          "Individually feasible minimums can exceed the shared resource budget together");
+    check(solve({{"unrouted", 1}}).first == "INFEASIBLE",
+          "A minimum without a routed candidate must make the regional model infeasible");
+}
+
 void regional_depot_plant_supply()
 {
     Product consumer;
@@ -1109,6 +1191,21 @@ void regional_depot_plant_supply()
     products[1].production_time = 60.0 / fractional_rate;
     minerals.front().limit = 31;
     check(solve() == 1, "Fractional Depot output can supply an equal fractional demand");
+
+    products[1].internal_supply_only = false;
+    products[1].value = 1;
+    products[1].production_time = 2;
+    layouts.at("crop").output_per_minute = 30;
+    products[0].depot_intermediate_rates["crop"] = 30;
+    Solver depot_minimum(products, minerals, areas, fuels, powers, region,
+                         {{"crop", 1}, {"product", 1}});
+    depot_minimum.set_render_layouts(false);
+    depot_minimum.set_blueprint_layouts(layouts);
+    check(!depot_minimum.solve() && depot_minimum.status() == "INFEASIBLE",
+          "Output reserved for a Depot consumer cannot also meet a sale minimum");
+    products[0].depot_intermediate_rates["crop"] = 29;
+    check(depot_minimum.solve() && depot_minimum.objective_value() == 2,
+          "Depot surplus can meet a sale minimum");
 }
 
 void blueprint(const Dataset &fixture)
@@ -1850,6 +1947,7 @@ int main(int argc, char **argv)
         shared_layout(imported);
         powered_blueprint(imported);
         regional_model();
+        regional_minimum_production();
         regional_depot_plant_supply();
         blueprint(fixture);
         destroy_repair(fixture);

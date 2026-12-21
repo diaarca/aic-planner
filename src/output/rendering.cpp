@@ -628,6 +628,8 @@ void BlueprintLayout::print() const
 void Solver::display_solution()
 {
     std::cout << "Solution Status: " << status() << std::endl;
+    if (!minimum_production_.empty())
+        std::cout << "Minimum production requirements met.\n";
     std::cout << "Objective Value (Net Value per Minute): "
               << (response_.objective_value() / static_cast<double>(obj_scale_factor_))
               << std::endl;

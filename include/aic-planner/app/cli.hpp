@@ -2,6 +2,7 @@
 
 #include "aic-planner/blueprint/blueprint_options.hpp"
 #include "aic-planner/logging.hpp"
+#include <map>
 #include <optional>
 #include <string>
 #include <utility>
@@ -29,6 +30,7 @@ struct CliOptions
     std::string folder;
     std::string target;
     std::string enkad_directory;
+    std::map<std::string, int> minimum_production;
     bool show_recipe_graph = false;
     bool show_production_network = false;
     bool show_blueprints = false;
